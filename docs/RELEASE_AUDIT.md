@@ -47,3 +47,19 @@ The CI workflow now targets Linux x86_64, macOS ARM64, and Windows x86_64 and ru
 **CONDITIONAL GO for v1.0.0 release candidate.**
 
 The local product, migrations, watcher lifecycle, backup path, cost precision, privacy posture, documentation, dependency audit, release packaging, and clean installation are evidenced by passing checks above. Final publication remains conditional on a successful GitHub Actions run for all three release targets. No local blocker remains for creating that release candidate, but the remote cross-platform checks were not available to this audit.
+
+## Mission 6 final-gate addendum
+
+The final local gate was rerun on 2026-12-25:
+
+- `cargo audit`: exit 0; zero vulnerabilities, with only the documented unmaintained chrono/chrono-tz warnings.
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --all-targets --all-features -- -D warnings`: passed.
+- `cargo test --all-features`: passed — 7 unit tests and 14 CLI integration tests.
+- `cargo build --release --locked`: passed.
+- `cargo package --locked --no-verify`: passed for `contextguard v1.0.0`.
+- Release binary acceptance scenario: passed for init, demo, database status/verify, backup and backup verification, agents discovery, and shell completions.
+- Linux archive plus SHA-256 sidecar: independently verified with `sha256sum -c`; packaged binary help invocation passed.
+- Final Git status: clean, `main` ahead of `origin/main` by 10 commits.
+
+The required GitHub Actions matrix is configured but has not run. The local Rust installation contains only `x86_64-unknown-linux-gnu`; therefore macOS ARM64 and Windows x86_64 hosted execution cannot be represented as local passes. This keeps the final verdict at **CONDITIONAL GO**, not GO.

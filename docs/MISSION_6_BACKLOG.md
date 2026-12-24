@@ -17,7 +17,8 @@ the release evidence and does not authorize publishing, tagging, or pushing.
 ## Highest-priority unfinished work
 
 - [ ] Produce the final Mission 6 verdict with exact commands, results, commits,
-  and Git status.
+  and Git status. **Completed locally as CONDITIONAL GO; hosted CI remains
+  pending.**
 
 ## External gate
 
