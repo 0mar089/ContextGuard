@@ -57,9 +57,11 @@ contextguard analyze FILE_OR_DIRECTORY... [--config FILE] [--format ...]
 contextguard otlp OTLP_JSON_OR_JSONL... [--config FILE] [--format ...]
 contextguard import FILE_OR_DIRECTORY... [--db FILE] [--otlp]
 contextguard history [--db FILE] [--limit N]
-contextguard stats [--db FILE] [--by project|provider|model|day]
+contextguard stats [--db FILE] [--by project|provider|model|agent|day]
 contextguard costs [--db FILE]
 contextguard watch [--path PATH] [--db FILE] [--otlp] [--once]
+contextguard db status [--db FILE]
+contextguard db export [--db FILE] [--limit N]
 contextguard demo [--format terminal|json|markdown]
 contextguard doctor [--config FILE]
 contextguard init [--path FILE]
@@ -85,6 +87,8 @@ contextguard watch --path .gemini/telemetry.log --otlp --db .contextguard/histor
 ```
 
 Use `--once` in scripts and tests. The watcher is monitoring-only; it does not block requests or collect prompts.
+
+The history database defaults to the platform local data directory under `contextguard/history.db`. Inspect it with `contextguard db status`; export stored metadata with `contextguard db export`. ContextGuard never deletes historical records automatically.
 
 ## Session schema
 
@@ -176,8 +180,9 @@ The test suite is deterministic and has no model or provider dependency. Fixture
 - [Pricing](docs/PRICING.md)
 - [Security](docs/SECURITY.md)
 - [Research](docs/research/ECOSYSTEM_RESEARCH.md)
-- [Competitive analysis](docs/research/COMPETITIVE_ANALYSIS.md)
+- [Competitive analysis](docs/COMPETITIVE_ANALYSIS.md)
 - [Roadmap](docs/ROADMAP.md)
+- [Release engineering](docs/RELEASING.md)
 
 ## Status and roadmap
 
