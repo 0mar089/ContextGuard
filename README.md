@@ -62,6 +62,10 @@ contextguard costs [--db FILE]
 contextguard watch [--path PATH] [--db FILE] [--otlp] [--once]
 contextguard db status [--db FILE]
 contextguard db export [--db FILE] [--limit N]
+contextguard db migrate [--db FILE]
+contextguard db verify [--db FILE]
+contextguard db backup [--db FILE] --destination FILE
+contextguard agents [--format terminal|json]
 contextguard demo [--format terminal|json|markdown]
 contextguard doctor [--config FILE]
 contextguard init [--path FILE]
@@ -88,7 +92,7 @@ contextguard watch --path .gemini/telemetry.log --otlp --db .contextguard/histor
 
 Use `--once` in scripts and tests. The watcher is monitoring-only; it does not block requests or collect prompts.
 
-The history database defaults to the platform local data directory under `contextguard/history.db`. Inspect it with `contextguard db status`; export stored metadata with `contextguard db export`. ContextGuard never deletes historical records automatically.
+The history database defaults to the platform local data directory under `contextguard/history.db`. Inspect it with `contextguard db status`, verify it with `contextguard db verify`, and create a non-overwriting backup with `contextguard db backup --destination ./history-backup.db`. Export stored metadata with `contextguard db export`. ContextGuard never deletes historical records automatically.
 
 ## Session schema
 
@@ -122,6 +126,8 @@ Run `contextguard init` to create a local TOML catalog. Prices are USD per milli
 
 ```toml
 schema_version = 1
+timezone = "Europe/Madrid"
+pricing_catalog_version = "local-1"
 
 [[prices]]
 provider = "openai-compatible"
@@ -155,6 +161,8 @@ Budget policies are declarative and monitoring-only. The first release validates
 | Gemini CLI local telemetry | Planned | Depends on export | Depends on export | Officially supports local file telemetry |
 | Claude Code / Cline / Cursor | Experimental research | Varies | Varies | Private storage formats are not treated as stable APIs |
 
+`contextguard agents` exposes this matrix at runtime and reports only known path presence. Discovery is informational; it never enables telemetry or edits another tool's configuration.
+
 ## Privacy and security
 
 Core operation is offline. ContextGuard stores no prompts or source code, does not make network calls, does not delete session data, refuses to overwrite an existing config with `init`, and reports file parse errors without echoing file contents. Integrations will be opt-in and documented by the files they read. See [SECURITY.md](SECURITY.md) and [docs/PRIVACY.md](docs/PRIVACY.md).
@@ -179,10 +187,12 @@ The test suite is deterministic and has no model or provider dependency. Fixture
 - [Integrations](docs/INTEGRATIONS.md)
 - [Pricing](docs/PRICING.md)
 - [Security](docs/SECURITY.md)
+- [Threat model](docs/THREAT_MODEL.md)
 - [Research](docs/research/ECOSYSTEM_RESEARCH.md)
 - [Competitive analysis](docs/COMPETITIVE_ANALYSIS.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Release engineering](docs/RELEASING.md)
+- [Benchmarks](docs/BENCHMARKS.md)
 
 ## Status and roadmap
 

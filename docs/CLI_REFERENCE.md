@@ -18,11 +18,17 @@ Analyze OTLP JSON or newline-delimited JSON exports using scalar OpenTelemetry G
 
 ## `watch`
 
-Polls explicit files or one-level directories. `--once` performs one pass; continuous mode sleeps between passes. Files are marked only after successful parsing and transactional ingestion, so partial writes are retried.
+Polls explicit files or one-level directories. `--once` performs one pass; continuous mode sleeps between passes. Files are marked only after successful parsing and transactional ingestion, so partial writes are retried. For `.jsonl` and `.log` files with `--otlp`, byte offsets and an incomplete final line are persisted in SQLite; truncation resets the offset.
 
 ## `db status` and `db export`
 
 `db status` reports schema and record counts. `db export` emits stored session metadata as JSON. These commands do not remove data.
+
+`db migrate` opens the database and applies pending migrations. `db verify` runs SQLite integrity checks. `db backup --destination FILE` uses SQLite's online vacuum backup and refuses to overwrite an existing destination.
+
+## `agents`
+
+Reports only known, explicit locations and integration status. It does not recursively scan the home directory or read private conversation files. Gemini CLI is marked partial because its documented local OpenTelemetry file is supported when the user enables it; private agent directories are not treated as compatible session formats.
 
 ## `demo`
 
