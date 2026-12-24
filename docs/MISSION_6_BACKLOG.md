@@ -11,10 +11,15 @@ the release evidence and does not authorize publishing, tagging, or pushing.
   x86_64 validation matrix, including locked release/package checks.
 - [x] Add dependency advisory auditing to CI and resolve the SQLite advisory
   found in the current lockfile.
+- [x] Re-run the complete acceptance scenario and inspect release artifact and
+  checksum behavior.
 
 ## Highest-priority unfinished work
 
-- [ ] Re-run the complete acceptance scenario and inspect release artifact and
-  checksum behavior.
 - [ ] Produce the final Mission 6 verdict with exact commands, results, commits,
   and Git status.
+
+## External gate
+
+- [ ] Run the GitHub Actions matrix on all three required hosted platforms.
+  This cannot be completed locally without pushing, which Mission 6 forbids.
