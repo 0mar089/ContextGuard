@@ -1,4 +1,6 @@
 use anyhow::{Context, Result};
+use chrono::{DateTime, Datelike};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -140,10 +142,16 @@ pub struct Config {
     pub session_paths: Vec<PathBuf>,
     #[serde(default)]
     pub pricing_catalog_version: Option<String>,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
 }
 
 fn default_schema() -> u32 {
     1
+}
+
+fn default_timezone() -> String {
+    "UTC".into()
 }
 
 impl Default for Config {
@@ -154,6 +162,7 @@ impl Default for Config {
             budget: Budget::default(),
             session_paths: Vec::new(),
             pricing_catalog_version: None,
+            timezone: default_timezone(),
         }
     }
 }
@@ -216,6 +225,12 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
             config.schema_version
         )
     }
+    config.timezone.parse::<Tz>().with_context(|| {
+        format!(
+            "unsupported timezone `{}`; use an IANA timezone such as `UTC` or `Europe/Madrid`",
+            config.timezone
+        )
+    })?;
     Ok(config)
 }
 
@@ -274,6 +289,14 @@ pub fn load_otel_sessions(paths: &[PathBuf]) -> Result<Vec<Session>> {
                 &path.display().to_string(),
             ));
         }
+    }
+    Ok(sessions)
+}
+
+pub fn load_otel_text(text: &str, source: &str) -> Result<Vec<Session>> {
+    let mut sessions = Vec::new();
+    for value in parse_json_documents(text)? {
+        sessions.extend(otel_sessions_from_value(&value, source));
     }
     Ok(sessions)
 }
@@ -691,6 +714,27 @@ pub fn analyze(sessions: Vec<Session>, config: &Config) -> AnalysisReport {
         &project_totals,
         &config.budget.project_usd,
     );
+    append_period_budget_diagnostics(
+        &mut diagnostics,
+        &reports,
+        config.budget.daily_usd,
+        "daily",
+        &config.timezone,
+    );
+    append_period_budget_diagnostics(
+        &mut diagnostics,
+        &reports,
+        config.budget.weekly_usd,
+        "weekly",
+        &config.timezone,
+    );
+    append_period_budget_diagnostics(
+        &mut diagnostics,
+        &reports,
+        config.budget.monthly_usd,
+        "monthly",
+        &config.timezone,
+    );
     let mut baseline_costs: Vec<f64> = reports
         .iter()
         .filter(|item| item.cost.priced && item.cost.usage_complete && item.cost.total_usd > 0.0)
@@ -738,6 +782,61 @@ fn append_group_budget_diagnostics(
                 });
             }
         }
+    }
+}
+
+fn append_period_budget_diagnostics(
+    diagnostics: &mut Vec<Diagnostic>,
+    reports: &[SessionReport],
+    limit: Option<f64>,
+    period: &str,
+    timezone: &str,
+) {
+    let Some(limit) = limit else { return };
+    let Ok(tz) = timezone.parse::<Tz>() else {
+        diagnostics.push(Diagnostic {
+            severity: "error".into(),
+            code: "invalid-timezone".into(),
+            message: format!("Cannot evaluate {period} budget with invalid timezone `{timezone}`"),
+            evidence: timezone.into(),
+            remediation: "Set budget timezone to a valid IANA timezone.".into(),
+            confirmed: true,
+        });
+        return;
+    };
+    let mut totals = std::collections::BTreeMap::new();
+    for item in reports {
+        if !item.cost.priced || !item.cost.usage_complete {
+            continue;
+        }
+        if let Some(key) = period_key(&item.session.started_at, &tz, period) {
+            *totals.entry(key).or_insert(0.0) += item.cost.total_usd;
+        }
+    }
+    for (key, total) in totals {
+        if total > limit {
+            diagnostics.push(Diagnostic { severity: "error".into(), code: format!("{period}-budget-exceeded"), message: format!("{period} budget exceeded for {key}"), evidence: format!("cost=${total:.6}, limit=${limit:.6}, timezone={timezone}"), remediation: "Review the affected time window and adjust the policy deliberately if appropriate.".into(), confirmed: true });
+        }
+    }
+}
+
+fn period_key(started_at: &str, timezone: &Tz, period: &str) -> Option<String> {
+    let parsed = DateTime::parse_from_rfc3339(started_at)
+        .ok()?
+        .with_timezone(timezone);
+    match period {
+        "daily" => Some(format!(
+            "{:04}-{:02}-{:02}",
+            parsed.year(),
+            parsed.month(),
+            parsed.day()
+        )),
+        "weekly" => {
+            let week = parsed.iso_week();
+            Some(format!("{:04}-W{:02}", week.year(), week.week()))
+        }
+        "monthly" => Some(format!("{:04}-{:02}", parsed.year(), parsed.month())),
+        _ => None,
     }
 }
 
@@ -898,5 +997,27 @@ mod tests {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.code == "cost-anomaly" && !diagnostic.confirmed)));
+    }
+    #[test]
+    fn daily_budget_uses_configured_timezone_calendar() {
+        let mut config = Config {
+            timezone: "Europe/Madrid".into(),
+            ..Config::default()
+        };
+        config.budget.daily_usd = Some(0.1);
+        config.prices.push(Price {
+            provider: "openai-compatible".into(),
+            model: "demo-coder".into(),
+            input_per_million: 10.0,
+            output_per_million: 30.0,
+            cached_input_per_million: Some(1.0),
+            source: Some("unit-test-catalog".into()),
+        });
+        let report = analyze(demo_sessions(), &config);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "daily-budget-exceeded"
+                && diagnostic.evidence.contains("timezone=Europe/Madrid")));
     }
 }

@@ -40,6 +40,12 @@ pub struct DatabaseStatus {
     pub tracked_files: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct IngestOffset {
+    pub byte_offset: u64,
+    pub pending: String,
+}
+
 pub struct HistoryStore {
     connection: Connection,
 }
@@ -52,7 +58,7 @@ impl HistoryStore {
         }
         let connection = Connection::open(path)
             .with_context(|| format!("opening history database {}", path.display()))?;
-        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1'); CREATE TABLE IF NOT EXISTS sessions (session_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, project TEXT, started_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, cost_microusd INTEGER NOT NULL DEFAULT 0, priced INTEGER NOT NULL, pricing_source TEXT, utilization_percent REAL, measurement TEXT NOT NULL, source TEXT NOT NULL, observed_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at); CREATE INDEX IF NOT EXISTS idx_sessions_provider_model ON sessions(provider, model); CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project); CREATE TABLE IF NOT EXISTS ingest_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL); ")?;
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1'); CREATE TABLE IF NOT EXISTS sessions (session_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, project TEXT, started_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, cost_microusd INTEGER NOT NULL DEFAULT 0, priced INTEGER NOT NULL, pricing_source TEXT, utilization_percent REAL, measurement TEXT NOT NULL, source TEXT NOT NULL, observed_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at); CREATE INDEX IF NOT EXISTS idx_sessions_provider_model ON sessions(provider, model); CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project); CREATE TABLE IF NOT EXISTS ingest_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ingest_offsets (path TEXT PRIMARY KEY, byte_offset INTEGER NOT NULL, pending TEXT NOT NULL); ")?;
         migrate_columns(&connection)?;
         Ok(Self { connection })
     }
@@ -103,6 +109,39 @@ impl HistoryStore {
         })
     }
 
+    pub fn verify(&self) -> Result<()> {
+        let integrity: String = self
+            .connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            anyhow::bail!("SQLite integrity check failed: {integrity}")
+        }
+        let foreign_keys: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_check",
+            [],
+            |row| row.get(0),
+        )?;
+        if foreign_keys != 0 {
+            anyhow::bail!("SQLite foreign-key check found {foreign_keys} violation(s)")
+        }
+        Ok(())
+    }
+
+    pub fn backup(&self, destination: &Path) -> Result<()> {
+        if destination.exists() {
+            anyhow::bail!(
+                "refusing to overwrite existing backup {}",
+                destination.display()
+            )
+        }
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.connection
+            .execute("VACUUM INTO ?1", [destination.display().to_string()])?;
+        Ok(())
+    }
+
     pub fn aggregates(&self, dimension: &str) -> Result<Vec<AggregateRow>> {
         let column = match dimension {
             "project" => "COALESCE(project, '(unknown project)')",
@@ -142,6 +181,31 @@ impl HistoryStore {
 
     pub fn mark_file_ingested(&self, path: &Path, size: u64, modified_ns: u128) -> Result<()> {
         self.connection.execute("INSERT INTO ingest_files(path, size, modified_ns) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET size=excluded.size, modified_ns=excluded.modified_ns", params![path.display().to_string(), size as i64, modified_ns as i64])?;
+        Ok(())
+    }
+
+    pub fn offset(&self, path: &Path) -> Result<IngestOffset> {
+        let value = self
+            .connection
+            .query_row(
+                "SELECT byte_offset, pending FROM ingest_offsets WHERE path = ?1",
+                [path.display().to_string()],
+                |row| {
+                    Ok(IngestOffset {
+                        byte_offset: row.get::<_, i64>(0)? as u64,
+                        pending: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(value.unwrap_or(IngestOffset {
+            byte_offset: 0,
+            pending: String::new(),
+        }))
+    }
+
+    pub fn save_offset(&self, path: &Path, offset: u64, pending: &str) -> Result<()> {
+        self.connection.execute("INSERT INTO ingest_offsets(path, byte_offset, pending) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET byte_offset=excluded.byte_offset, pending=excluded.pending", params![path.display().to_string(), offset as i64, pending])?;
         Ok(())
     }
 }
@@ -194,7 +258,7 @@ fn migrate_columns(connection: &Connection) -> Result<()> {
     if !columns.iter().any(|column| column == "pricing_source") {
         connection.execute("ALTER TABLE sessions ADD COLUMN pricing_source TEXT", [])?;
     }
-    connection.execute("UPDATE schema_meta SET value = '2' WHERE key = 'schema_version' AND CAST(value AS INTEGER) < 2", [])?;
+    connection.execute("UPDATE schema_meta SET value = '3' WHERE key = 'schema_version' AND CAST(value AS INTEGER) < 3", [])?;
     Ok(())
 }
 

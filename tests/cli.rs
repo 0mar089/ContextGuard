@@ -182,5 +182,134 @@ fn database_status_migrates_v1_schema() {
         .unwrap();
     assert!(output.status.success());
     let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(status["schema_version"], 2);
+    assert_eq!(status["schema_version"], 3);
+}
+
+#[test]
+fn database_verify_and_backup_are_safe() {
+    let dir = tempdir();
+    let db = dir.join("history.db");
+    let backup = dir.join("history-backup.db");
+    let output = command()
+        .args(["db", "status", "--db", db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = command()
+        .args(["db", "verify", "--db", db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = command()
+        .args([
+            "db",
+            "backup",
+            "--db",
+            db.to_str().unwrap(),
+            "--destination",
+            backup.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(backup.exists());
+    let output = command()
+        .args([
+            "db",
+            "backup",
+            "--db",
+            db.to_str().unwrap(),
+            "--destination",
+            backup.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn incremental_otlp_watch_recovers_partial_final_line() {
+    let dir = tempdir();
+    let file = dir.join("telemetry.jsonl");
+    let db = dir.join("history.db");
+    let line = r#"{"spans":[{"traceId":"trace-1","spanId":"span-1","startTimeUnixNano":"123","attributes":[{"key":"gen_ai.system","value":{"stringValue":"fixture"}},{"key":"gen_ai.request.model","value":{"stringValue":"model"}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":"10"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"5"}}]}]}"#;
+    fs::write(&file, line).unwrap();
+    let first = command()
+        .args([
+            "watch",
+            "--path",
+            file.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--otlp",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+    use std::io::Write;
+    let mut append = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    append.write_all(b"\n").unwrap();
+    let second = command()
+        .args([
+            "watch",
+            "--path",
+            file.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--otlp",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    let output = command()
+        .args(["history", "--db", db.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn agents_discovery_is_machine_readable_and_non_recursive() {
+    let output = command()
+        .args(["agents", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let agents: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|agent| agent["agent"] == "Gemini CLI" && agent["status"] == "partial"));
+}
+
+#[test]
+fn initialized_configuration_is_loadable() {
+    let dir = tempdir();
+    let config = dir.join("config.toml");
+    let output = command()
+        .args(["init", "--path", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = command()
+        .args([
+            "demo",
+            "--config",
+            config.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("pricing_source"));
 }

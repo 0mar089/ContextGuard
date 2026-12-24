@@ -8,6 +8,8 @@ use contextguard::{
 };
 use std::{
     fs,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -110,6 +112,11 @@ enum Commands {
     },
     /// Generate shell completion scripts.
     Completions { shell: Shell },
+    /// Detect known agent/configuration locations without reading private content.
+    Agents {
+        #[arg(long, default_value = "terminal")]
+        format: String,
+    },
     /// Run a deterministic fictional session and show the full report.
     Demo {
         #[arg(long, default_value = "terminal")]
@@ -144,6 +151,23 @@ enum DbCommands {
         db: Option<PathBuf>,
         #[arg(long, default_value_t = 10000)]
         limit: u32,
+    },
+    /// Apply pending migrations and report the resulting schema.
+    Migrate {
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Verify SQLite integrity without changing data.
+    Verify {
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Create a non-destructive SQLite backup; destination must not exist.
+    Backup {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        destination: PathBuf,
     },
 }
 
@@ -218,18 +242,120 @@ fn run() -> Result<ExitCode> {
         Commands::Db { command } => match command {
             DbCommands::Status { db, format } => db_status(db.as_deref(), &format),
             DbCommands::Export { db, limit } => show_history(db.as_deref(), limit, "json"),
+            DbCommands::Migrate { db } => {
+                let store = history_store(db.as_deref())?;
+                println!("Database schema: {}", store.status()?.schema_version);
+                Ok(ExitCode::SUCCESS)
+            }
+            DbCommands::Verify { db } => {
+                let store = history_store(db.as_deref())?;
+                store.verify()?;
+                println!("Database integrity: ok");
+                Ok(ExitCode::SUCCESS)
+            }
+            DbCommands::Backup { db, destination } => {
+                let store = history_store(db.as_deref())?;
+                store.backup(&destination)?;
+                println!("Backup written to {}", destination.display());
+                Ok(ExitCode::SUCCESS)
+            }
         },
         Commands::Completions { shell } => {
             let mut command = Cli::command();
             generate(shell, &mut command, "contextguard", &mut std::io::stdout());
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Agents { format } => show_agents(&format),
         Commands::Demo { format, config } => {
             report(demo_sessions(), config.as_deref(), Some(&format))
         }
         Commands::Doctor { config } => doctor(config.as_deref()),
         Commands::Init { path } => init_config(path),
     }
+}
+
+#[derive(serde::Serialize)]
+struct AgentDiscovery {
+    agent: &'static str,
+    status: &'static str,
+    source: &'static str,
+    detected_paths: Vec<String>,
+    notes: &'static str,
+}
+
+fn show_agents(format: &str) -> Result<ExitCode> {
+    let cwd = std::env::current_dir()?;
+    let home = dirs::home_dir();
+    let known = |relative: &str| -> Vec<String> {
+        let mut paths = Vec::new();
+        let project = cwd.join(relative);
+        if project.exists() {
+            paths.push(project.display().to_string());
+        }
+        if let Some(home) = &home {
+            let path = home.join(relative);
+            if path.exists() && !paths.contains(&path.display().to_string()) {
+                paths.push(path.display().to_string());
+            }
+        }
+        paths
+    };
+    let agents = vec![
+        AgentDiscovery {
+            agent: "ContextGuard JSON",
+            status: "stable",
+            source: "normalized local sessions",
+            detected_paths: known(".contextguard/sessions"),
+            notes: "Analyze with scan or import.",
+        },
+        AgentDiscovery {
+            agent: "Gemini CLI",
+            status: "partial",
+            source: "documented OpenTelemetry local file",
+            detected_paths: known(".gemini/telemetry.log"),
+            notes:
+                "Enable local telemetry explicitly; ContextGuard does not modify Gemini settings.",
+        },
+        AgentDiscovery {
+            agent: "Claude Code",
+            status: "experimental",
+            source: "no stable third-party source detected",
+            detected_paths: known(".claude"),
+            notes: "Directory presence is not treated as session compatibility.",
+        },
+        AgentDiscovery {
+            agent: "OpenAI Codex CLI",
+            status: "research",
+            source: "no stable third-party export detected",
+            detected_paths: Vec::new(),
+            notes: "Use an explicit supported export when available.",
+        },
+        AgentDiscovery {
+            agent: "Cline / Cursor",
+            status: "research",
+            source: "private or editor-managed storage",
+            detected_paths: Vec::new(),
+            notes: "No private storage is scanned automatically.",
+        },
+    ];
+    if format == "json" {
+        println!("{}", serde_json::to_string_pretty(&agents)?);
+    } else {
+        for agent in agents {
+            println!(
+                "{:<18} {:<12} {}",
+                agent.agent,
+                agent.status,
+                if agent.detected_paths.is_empty() {
+                    "no known path detected".into()
+                } else {
+                    agent.detected_paths.join(", ")
+                }
+            );
+            println!("  {}", agent.notes);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn db_status(db_path: Option<&Path>, format: &str) -> Result<ExitCode> {
@@ -348,6 +474,18 @@ fn watch_once(
         if !store.file_changed(&file, metadata.len(), modified_ns)? {
             continue;
         }
+        if otlp
+            && matches!(
+                file.extension().and_then(|extension| extension.to_str()),
+                Some("jsonl" | "log")
+            )
+        {
+            if ingest_otel_jsonl_incremental(&file, config, store)? {
+                imported += 1;
+            }
+            store.mark_file_ingested(&file, metadata.len(), modified_ns)?;
+            continue;
+        }
         let loaded = if otlp {
             load_otel_sessions(std::slice::from_ref(&file))
         } else {
@@ -366,6 +504,82 @@ fn watch_once(
             ),
         }
     }
+    Ok(imported)
+}
+
+const MAX_JSONL_RECORD_BYTES: usize = 4 * 1024 * 1024;
+
+fn ingest_otel_jsonl_incremental(
+    path: &Path,
+    config: &contextguard::Config,
+    store: &mut HistoryStore,
+) -> Result<bool> {
+    let metadata = fs::metadata(path)?;
+    let mut state = store.offset(path)?;
+    if metadata.len() < state.byte_offset {
+        state.byte_offset = 0;
+        state.pending.clear();
+    }
+    let mut file = File::open(path)?;
+    let read_offset = state.byte_offset + state.pending.len() as u64;
+    file.seek(SeekFrom::Start(read_offset))?;
+    let mut appended = Vec::new();
+    file.read_to_end(&mut appended)?;
+    if appended.is_empty() && state.pending.is_empty() {
+        return Ok(false);
+    }
+    let mut combined = state.pending.into_bytes();
+    combined.extend_from_slice(&appended);
+    let file_end = metadata.len();
+    let original_offset = state.byte_offset;
+    let mut consumed = 0usize;
+    let mut imported = false;
+    let mut pending = String::new();
+    for segment in combined.split_inclusive(|byte| *byte == b'\n') {
+        if !segment.ends_with(b"\n") {
+            pending = String::from_utf8_lossy(segment).into_owned();
+            break;
+        }
+        let line_start = original_offset + consumed as u64;
+        consumed += segment.len();
+        let line = segment.strip_suffix(b"\n").unwrap_or(segment);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if line.len() > MAX_JSONL_RECORD_BYTES {
+            eprintln!(
+                "contextguard: skipped oversized telemetry record in {}",
+                path.display()
+            );
+            continue;
+        }
+        let text = String::from_utf8_lossy(line);
+        match contextguard::load_otel_text(&text, &format!("{}#{}", path.display(), line_start)) {
+            Ok(mut sessions) => {
+                for session in &mut sessions {
+                    session.id = format!("{}@{}", session.id, line_start);
+                    session.source = format!("{}#{}", path.display(), line_start);
+                }
+                let report = analyze(sessions, config);
+                store.ingest(&report)?;
+                imported = true;
+            }
+            Err(_) => eprintln!(
+                "contextguard: skipped malformed telemetry record in {}",
+                path.display()
+            ),
+        }
+    }
+    if pending.len() > MAX_JSONL_RECORD_BYTES {
+        eprintln!(
+            "contextguard: discarded oversized incomplete telemetry record in {}",
+            path.display()
+        );
+        pending.clear();
+    }
+    let new_offset = file_end.saturating_sub(pending.len() as u64);
+    store.save_offset(path, new_offset, &pending)?;
     Ok(imported)
 }
 
@@ -522,7 +736,7 @@ fn init_config(path: Option<PathBuf>) -> Result<ExitCode> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let config = "# ContextGuard configuration\nschema_version = 1\n\n# Prices are transparent local estimates in USD per million tokens.\n[[prices]]\nprovider = \"openai-compatible\"\nmodel = \"demo-coder\"\ninput_per_million = 1.00\noutput_per_million = 3.00\ncached_input_per_million = 0.10\n\n[budget]\nwarning_percent = 80\n# session_usd = 1.00\n";
+    let config = "# ContextGuard configuration\nschema_version = 1\ntimezone = \"UTC\"\npricing_catalog_version = \"local-1\"\n\n# Prices are transparent local estimates in USD per million tokens.\n[[prices]]\nprovider = \"openai-compatible\"\nmodel = \"demo-coder\"\ninput_per_million = 1.00\noutput_per_million = 3.00\ncached_input_per_million = 0.10\nsource = \"manual local catalog\"\n\n[budget]\nwarning_percent = 80\n# session_usd = 1.00\n# daily_usd = 10.00\n# weekly_usd = 50.00\n# monthly_usd = 200.00\n";
     fs::write(&path, config).with_context(|| format!("writing {}", path.display()))?;
     println!("Wrote {}", path.display());
     Ok(ExitCode::SUCCESS)
