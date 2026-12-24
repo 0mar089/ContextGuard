@@ -1,0 +1,22 @@
+[package]
+name = "contextguard"
+version = "0.1.0"
+edition = "2021"
+description = "Understand and control your AI coding context"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/0mar089/ContextGuard"
+keywords = ["cli", "ai", "tokens", "observability", "privacy"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+[[bin]]
+name = "contextguard"
+path = "src/main.rs"
