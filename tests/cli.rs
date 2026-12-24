@@ -58,3 +58,33 @@ fn init_refuses_to_overwrite() {
         .unwrap()
         .contains("refusing to overwrite"));
 }
+
+#[test]
+fn otlp_adapter_aggregates_genai_usage_without_prompt_content() {
+    let dir = tempdir();
+    let file = dir.join("traces.json");
+    fs::write(&file, r#"{
+      "resourceSpans": [{
+        "resource": {"attributes": [{"key":"service.name","value":{"stringValue":"fixture-agent"}}]},
+        "scopeSpans": [{"spans": [
+          {"traceId":"trace-1","startTimeUnixNano":"123","attributes":[
+            {"key":"gen_ai.system","value":{"stringValue":"fixture-provider"}},
+            {"key":"gen_ai.request.model","value":{"stringValue":"fixture-model"}},
+            {"key":"gen_ai.conversation.id","value":{"stringValue":"session-1"}},
+            {"key":"gen_ai.usage.input_tokens","value":{"intValue":"100"}},
+            {"key":"gen_ai.usage.output_tokens","value":{"intValue":"25"}},
+            {"key":"prompt.secret","value":{"stringValue":"must not appear"}}
+          ]}
+        ]}]
+      }]
+    }"#).unwrap();
+    let output = command()
+        .args(["otlp", file.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("\"input_tokens\": 100"));
+    assert!(stdout.contains("\"output_tokens\": 25"));
+    assert!(!stdout.contains("must not appear"));
+}

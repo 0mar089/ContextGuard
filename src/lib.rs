@@ -201,6 +201,203 @@ pub fn load_sessions(paths: &[PathBuf]) -> Result<Vec<Session>> {
     Ok(sessions)
 }
 
+/// Load OpenTelemetry JSON exports containing GenAI span attributes.
+///
+/// The adapter accepts OTLP JSON documents and newline-delimited documents. It
+/// only reads scalar metadata and usage attributes; prompt and tool payloads
+/// are intentionally ignored.
+pub fn load_otel_sessions(paths: &[PathBuf]) -> Result<Vec<Session>> {
+    let mut sessions = Vec::new();
+    for path in paths {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("reading OpenTelemetry export {}", path.display()))?;
+        let values = parse_json_documents(&text)
+            .with_context(|| format!("parsing OpenTelemetry export {}", path.display()))?;
+        for value in values {
+            sessions.extend(otel_sessions_from_value(
+                &value,
+                &path.display().to_string(),
+            ));
+        }
+    }
+    Ok(sessions)
+}
+
+fn parse_json_documents(text: &str) -> Result<Vec<serde_json::Value>> {
+    if let Ok(value) = serde_json::from_str(text) {
+        return Ok(vec![value]);
+    }
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).context("invalid JSON line"))
+        .collect()
+}
+
+fn otel_sessions_from_value(value: &serde_json::Value, source: &str) -> Vec<Session> {
+    let mut spans = Vec::new();
+    if let Some(resource_spans) = value.get("resourceSpans").and_then(|v| v.as_array()) {
+        for resource in resource_spans {
+            let resource_attrs = attributes(
+                resource
+                    .pointer("/resource/attributes")
+                    .unwrap_or(&serde_json::Value::Null),
+            );
+            let agent = resource_attrs
+                .get("service.name")
+                .cloned()
+                .unwrap_or_else(|| "OpenTelemetry".into());
+            if let Some(scopes) = resource.get("scopeSpans").and_then(|v| v.as_array()) {
+                for scope in scopes {
+                    if let Some(items) = scope.get("spans").and_then(|v| v.as_array()) {
+                        for span in items {
+                            spans.push((span, agent.clone(), resource_attrs.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(items) = value.get("spans").and_then(|v| v.as_array()) {
+        for span in items {
+            spans.push((
+                span,
+                "OpenTelemetry".into(),
+                std::collections::BTreeMap::new(),
+            ));
+        }
+    } else if value.get("attributes").is_some() {
+        spans.push((
+            value,
+            "OpenTelemetry".into(),
+            std::collections::BTreeMap::new(),
+        ));
+    }
+
+    let mut grouped: std::collections::BTreeMap<String, Session> =
+        std::collections::BTreeMap::new();
+    for (span, default_agent, resource_attrs) in spans {
+        let mut attrs = resource_attrs.clone();
+        attrs.extend(attributes(
+            span.get("attributes").unwrap_or(&serde_json::Value::Null),
+        ));
+        let model = attrs
+            .get("gen_ai.request.model")
+            .or_else(|| attrs.get("gen_ai.response.model"))
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        let provider = attrs
+            .get("gen_ai.system")
+            .or_else(|| attrs.get("gen_ai.provider.name"))
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        let agent = attrs
+            .get("gen_ai.agent.name")
+            .cloned()
+            .unwrap_or(default_agent);
+        let id = attrs
+            .get("gen_ai.conversation.id")
+            .or_else(|| attrs.get("session.id"))
+            .cloned()
+            .or_else(|| {
+                span.get("traceId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                span.get("spanId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_owned()
+            });
+        let key = format!("{agent}\u{1f}{provider}\u{1f}{model}\u{1f}{id}");
+        let input = numeric_attr(&attrs, "gen_ai.usage.input_tokens");
+        let output = numeric_attr(&attrs, "gen_ai.usage.output_tokens");
+        let cached = numeric_attr(&attrs, "gen_ai.usage.cache_read.input_tokens")
+            .or_else(|| numeric_attr(&attrs, "gen_ai.usage.cached_input_tokens"));
+        let entry = grouped.entry(key).or_insert_with(|| Session {
+            id,
+            agent: agent.clone(),
+            provider: provider.clone(),
+            model: model.clone(),
+            started_at: span
+                .get("startTimeUnixNano")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .into(),
+            ended_at: None,
+            context_window: None,
+            usage: Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                reasoning_tokens: 0,
+                measurement: Measurement::Unknown,
+            },
+            requests: 0,
+            project: resource_attrs.get("deployment.environment.name").cloned(),
+            source: source.into(),
+        });
+        entry.requests += 1;
+        entry.usage.input_tokens += input.unwrap_or(0);
+        entry.usage.output_tokens += output.unwrap_or(0);
+        entry.usage.cached_input_tokens += cached.unwrap_or(0);
+        if input.is_some() || output.is_some() {
+            entry.usage.measurement = Measurement::Exact;
+        }
+    }
+    grouped.into_values().collect()
+}
+
+fn attributes(value: &serde_json::Value) -> std::collections::BTreeMap<String, String> {
+    let mut result = std::collections::BTreeMap::new();
+    let Some(items) = value.as_array() else {
+        return result;
+    };
+    for item in items {
+        let Some(key) = item.get("key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(value) = item.get("value") else {
+            continue;
+        };
+        let scalar = value
+            .get("stringValue")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                value
+                    .get("intValue")
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v.to_string())
+            })
+            .or_else(|| {
+                value
+                    .get("intValue")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                value
+                    .get("doubleValue")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v.to_string())
+            })
+            .or_else(|| {
+                value
+                    .get("boolValue")
+                    .and_then(|v| v.as_bool())
+                    .map(|v| v.to_string())
+            });
+        if let Some(value) = scalar {
+            result.insert(key.to_owned(), value);
+        }
+    }
+    result
+}
+
+fn numeric_attr(attrs: &std::collections::BTreeMap<String, String>, key: &str) -> Option<u64> {
+    attrs.get(key).and_then(|value| value.parse::<u64>().ok())
+}
+
 pub fn discover_paths(root: Option<&Path>) -> Vec<PathBuf> {
     let mut result = Vec::new();
     if let Some(root) = root {

@@ -16,6 +16,7 @@ The first release is intentionally conservative: observed values are distinguish
 cargo run -- demo
 cargo run -- demo --format json
 cargo run -- demo --format markdown
+cargo run -- otlp path/to/otlp.json --format json
 ```
 
 Example output:
@@ -51,6 +52,7 @@ The repository currently has no release binaries; `cargo install` is the reprodu
 ```text
 contextguard scan [--path PATH] [--config FILE] [--format terminal|json|markdown]
 contextguard analyze FILE_OR_DIRECTORY... [--config FILE] [--format ...]
+contextguard otlp OTLP_JSON_OR_JSONL... [--config FILE] [--format ...]
 contextguard demo [--format terminal|json|markdown]
 contextguard doctor [--config FILE]
 contextguard init [--path FILE]
@@ -110,7 +112,7 @@ The first release validates and reports budgets; it does not block requests sent
 | Source | Current status | Exact tokens | Context window | Notes |
 |---|---|---:|---:|---|
 | ContextGuard JSON | Stable | If supplied | If supplied | Versioned normalized input |
-| OpenTelemetry GenAI export | Planned | Intended | Usually absent | Align with semantic conventions before claiming support |
+| OpenTelemetry GenAI JSON/JSONL | Stable | If exported | Usually absent | Reads scalar GenAI attributes; ignores prompt/tool payloads |
 | Gemini CLI local telemetry | Planned | Depends on export | Depends on export | Officially supports local file telemetry |
 | Claude Code / Cline / Cursor | Experimental research | Varies | Varies | Private storage formats are not treated as stable APIs |
 

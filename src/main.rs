@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use contextguard::{
-    analyze, default_config_path, demo_sessions, discover_paths, load_config, load_sessions,
-    markdown,
+    analyze, default_config_path, demo_sessions, discover_paths, load_config, load_otel_sessions,
+    load_sessions, markdown,
 };
 use std::{fs, path::PathBuf, process::ExitCode};
 
@@ -36,6 +36,14 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long)]
         format: Option<String>,
+    },
+    /// Analyze OTLP JSON or newline-delimited JSON spans using GenAI attributes.
+    Otlp {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = "terminal")]
+        format: String,
     },
     /// Run a deterministic fictional session and show the full report.
     Demo {
@@ -92,6 +100,20 @@ fn run() -> Result<ExitCode> {
                 )
             }
             report(load_sessions(&paths)?, config.as_deref(), format.as_deref())
+        }
+        Commands::Otlp {
+            paths,
+            config,
+            format,
+        } => {
+            if paths.is_empty() {
+                anyhow::bail!("otlp requires at least one JSON or JSONL export")
+            }
+            report(
+                load_otel_sessions(&paths)?,
+                config.as_deref(),
+                Some(&format),
+            )
         }
         Commands::Demo { format, config } => {
             report(demo_sessions(), config.as_deref(), Some(&format))
