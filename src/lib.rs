@@ -177,6 +177,8 @@ pub struct CostBreakdown {
     pub usage_complete: bool,
     pub cost_microusd: i64,
     pub pricing_source: Option<String>,
+    #[serde(default)]
+    pub pricing_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,28 +534,47 @@ pub fn calculate_cost(session: &Session, price: Option<&Price>) -> CostBreakdown
             usage_complete,
             cost_microusd: 0,
             pricing_source: None,
+            pricing_error: None,
         };
     };
-    let input_micros = if session.usage.input_tokens_known {
-        (session.usage.input_tokens as f64 * price.input_per_million).round() as i64
-    } else {
-        0
+    let input_micros = session
+        .usage
+        .input_tokens_known
+        .then(|| micros_for_tokens(session.usage.input_tokens, price.input_per_million))
+        .flatten()
+        .unwrap_or(0);
+    let output_micros = session
+        .usage
+        .output_tokens_known
+        .then(|| micros_for_tokens(session.usage.output_tokens, price.output_per_million))
+        .flatten()
+        .unwrap_or(0);
+    let cached_rate = price
+        .cached_input_per_million
+        .unwrap_or(price.input_per_million);
+    let cached_micros = session
+        .usage
+        .cached_input_tokens_known
+        .then(|| micros_for_tokens(session.usage.cached_input_tokens, cached_rate))
+        .flatten()
+        .unwrap_or(0);
+    let arithmetic_valid = (!session.usage.input_tokens_known
+        || micros_for_tokens(session.usage.input_tokens, price.input_per_million).is_some())
+        && (!session.usage.output_tokens_known
+            || micros_for_tokens(session.usage.output_tokens, price.output_per_million).is_some())
+        && (!session.usage.cached_input_tokens_known
+            || micros_for_tokens(session.usage.cached_input_tokens, cached_rate).is_some());
+    let Some(cost_microusd) = input_micros
+        .checked_add(output_micros)
+        .and_then(|value| value.checked_add(cached_micros))
+    else {
+        return invalid_cost("priced cost exceeds the supported micro-USD range");
     };
-    let output_micros = if session.usage.output_tokens_known {
-        (session.usage.output_tokens as f64 * price.output_per_million).round() as i64
-    } else {
-        0
-    };
-    let cached_micros = if session.usage.cached_input_tokens_known {
-        (session.usage.cached_input_tokens as f64
-            * price
-                .cached_input_per_million
-                .unwrap_or(price.input_per_million))
-        .round() as i64
-    } else {
-        0
-    };
-    let cost_microusd = input_micros + output_micros + cached_micros;
+    if !arithmetic_valid {
+        return invalid_cost(
+            "price must be finite and non-negative, and the result must fit micro-USD",
+        );
+    }
     let input = input_micros as f64 / 1_000_000.0;
     let output = output_micros as f64 / 1_000_000.0;
     let cached = cached_micros as f64 / 1_000_000.0;
@@ -571,6 +592,32 @@ pub fn calculate_cost(session: &Session, price: Option<&Price>) -> CostBreakdown
                 .clone()
                 .unwrap_or_else(|| "local-config".into()),
         ),
+        pricing_error: None,
+    }
+}
+
+fn micros_for_tokens(tokens: u64, price_per_million: f64) -> Option<i64> {
+    if !price_per_million.is_finite() || price_per_million < 0.0 {
+        return None;
+    }
+    let micros = (tokens as f64) * price_per_million;
+    if !micros.is_finite() || micros > i64::MAX as f64 {
+        return None;
+    }
+    Some(micros.round() as i64)
+}
+
+fn invalid_cost(message: &str) -> CostBreakdown {
+    CostBreakdown {
+        input_usd: 0.0,
+        output_usd: 0.0,
+        cached_input_usd: 0.0,
+        total_usd: 0.0,
+        priced: false,
+        usage_complete: false,
+        cost_microusd: 0,
+        pricing_source: None,
+        pricing_error: Some(message.into()),
     }
 }
 
@@ -599,7 +646,18 @@ pub fn analyze(sessions: Vec<Session>, config: &Config) -> AnalysisReport {
                     * 100.0
             });
         let mut local = Vec::new();
-        if !cost.priced {
+        if let Some(error) = &cost.pricing_error {
+            local.push(Diagnostic {
+                severity: "error".into(),
+                code: "invalid-pricing".into(),
+                message: format!("Cannot calculate a safe cost: {error}"),
+                evidence: format!("provider={}, model={}", session.provider, session.model),
+                remediation:
+                    "Correct the local price profile or usage values before relying on cost data."
+                        .into(),
+                confirmed: true,
+            });
+        } else if !cost.priced {
             local.push(Diagnostic {
                 severity: "warning".into(),
                 code: "unknown-pricing".into(),
@@ -941,6 +999,22 @@ mod tests {
         };
         let c = calculate_cost(s, Some(&p));
         assert!((c.total_usd - 0.312).abs() < 0.0001);
+    }
+    #[test]
+    fn cost_rejects_non_finite_or_overflowing_prices() {
+        let mut session = demo_sessions()[0].clone();
+        session.usage.input_tokens = u64::MAX;
+        let price = Price {
+            provider: session.provider.clone(),
+            model: session.model.clone(),
+            input_per_million: f64::MAX,
+            output_per_million: 1.0,
+            cached_input_per_million: None,
+            source: None,
+        };
+        let cost = calculate_cost(&session, Some(&price));
+        assert!(!cost.priced);
+        assert!(cost.pricing_error.is_some());
     }
     #[test]
     fn analysis_surfaces_unknown_pricing() {

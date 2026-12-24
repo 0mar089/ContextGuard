@@ -186,6 +186,24 @@ fn database_status_migrates_v1_schema() {
 }
 
 #[test]
+fn database_rejects_unsupported_future_schema() {
+    let dir = tempdir();
+    let db = dir.join("future.db");
+    let connection = Connection::open(&db).unwrap();
+    connection
+        .execute_batch("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO schema_meta VALUES ('schema_version','99');")
+        .unwrap();
+    let output = command()
+        .args(["db", "status", "--db", db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("unsupported ContextGuard database schema version"));
+}
+
+#[test]
 fn database_verify_and_backup_are_safe() {
     let dir = tempdir();
     let db = dir.join("history.db");
@@ -213,6 +231,11 @@ fn database_verify_and_backup_are_safe() {
         .unwrap();
     assert!(output.status.success());
     assert!(backup.exists());
+    let output = command()
+        .args(["db", "verify", "--db", backup.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
     let output = command()
         .args([
             "db",
@@ -272,6 +295,97 @@ fn incremental_otlp_watch_recovers_partial_final_line() {
         .unwrap();
     let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(history.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn incremental_otlp_watch_handles_same_size_replacement_and_truncation() {
+    let dir = tempdir();
+    let file = dir.join("telemetry.jsonl");
+    let db = dir.join("history.db");
+    let base = r#"{"spans":[{"traceId":"TRACE","spanId":"span-1","startTimeUnixNano":"123","attributes":[{"key":"gen_ai.system","value":{"stringValue":"PROVIDER"}},{"key":"gen_ai.request.model","value":{"stringValue":"model"}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":"10"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"5"}}]}]}"#;
+    let line = |trace: &str, provider: &str| {
+        format!(
+            "{}\n",
+            base.replace("TRACE", trace).replace("PROVIDER", provider)
+        )
+    };
+    let first = line("trace-1", "provider-a");
+    let replacement = line("trace-2", "provider-b");
+    assert_eq!(first.len(), replacement.len());
+    fs::write(&file, first).unwrap();
+    let output = command()
+        .args([
+            "watch",
+            "--path",
+            file.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--otlp",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    fs::write(&file, replacement).unwrap();
+    let output = command()
+        .args([
+            "watch",
+            "--path",
+            file.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--otlp",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = command()
+        .args(["history", "--db", db.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 2);
+
+    fs::write(&file, line("trace-3", "provider-c")).unwrap();
+    let output = command()
+        .args([
+            "watch",
+            "--path",
+            file.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--otlp",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = command()
+        .args(["history", "--db", db.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn invalid_timezone_is_rejected_at_config_load() {
+    let dir = tempdir();
+    let config = dir.join("config.toml");
+    fs::write(
+        &config,
+        "schema_version = 1\ntimezone = \"Not/A_Timezone\"\n",
+    )
+    .unwrap();
+    let output = command()
+        .args(["demo", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("unsupported timezone"));
 }
 
 #[test]

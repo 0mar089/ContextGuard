@@ -35,11 +35,22 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: Compress-Archive -Path target/${{ matrix.target }}/release/contextguard.exe -DestinationPath contextguard-${{ matrix.target }}.zip
+      - name: Create Unix checksum
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: sha256sum contextguard-${{ matrix.target }}.tar.gz > contextguard-${{ matrix.target }}.tar.gz.sha256
+      - name: Create Windows checksum
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $archive = "contextguard-${{ matrix.target }}.zip"
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii "${archive}.sha256"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: contextguard-${{ matrix.target }}
-          path: contextguard-${{ matrix.target }}.${{ matrix.archive }}
+          path: contextguard-${{ matrix.target }}.*
 
   publish:
     needs: build

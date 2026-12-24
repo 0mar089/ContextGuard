@@ -44,6 +44,7 @@ pub struct DatabaseStatus {
 pub struct IngestOffset {
     pub byte_offset: u64,
     pub pending: String,
+    pub fingerprint: String,
 }
 
 pub struct HistoryStore {
@@ -56,10 +57,22 @@ impl HistoryStore {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating history directory {}", parent.display()))?;
         }
-        let connection = Connection::open(path)
+        let mut connection = Connection::open(path)
             .with_context(|| format!("opening history database {}", path.display()))?;
-        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1'); CREATE TABLE IF NOT EXISTS sessions (session_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, project TEXT, started_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, cost_microusd INTEGER NOT NULL DEFAULT 0, priced INTEGER NOT NULL, pricing_source TEXT, utilization_percent REAL, measurement TEXT NOT NULL, source TEXT NOT NULL, observed_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at); CREATE INDEX IF NOT EXISTS idx_sessions_provider_model ON sessions(provider, model); CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project); CREATE TABLE IF NOT EXISTS ingest_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ingest_offsets (path TEXT PRIMARY KEY, byte_offset INTEGER NOT NULL, pending TEXT NOT NULL); ")?;
-        migrate_columns(&connection)?;
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1');")?;
+        let schema_version: u32 = connection
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?
+            .parse()
+            .with_context(|| "invalid schema version in SQLite metadata")?;
+        if schema_version > 3 {
+            anyhow::bail!("unsupported ContextGuard database schema version {schema_version}; this binary supports up to version 3")
+        }
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS sessions (session_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, project TEXT, started_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, cost_microusd INTEGER NOT NULL DEFAULT 0, priced INTEGER NOT NULL, pricing_source TEXT, utilization_percent REAL, measurement TEXT NOT NULL, source TEXT NOT NULL, observed_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at); CREATE INDEX IF NOT EXISTS idx_sessions_provider_model ON sessions(provider, model); CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project); CREATE TABLE IF NOT EXISTS ingest_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ingest_offsets (path TEXT PRIMARY KEY, byte_offset INTEGER NOT NULL, pending TEXT NOT NULL, fingerprint TEXT NOT NULL DEFAULT ''); ")?;
+        migrate_columns(&mut connection)?;
         Ok(Self { connection })
     }
 
@@ -188,12 +201,13 @@ impl HistoryStore {
         let value = self
             .connection
             .query_row(
-                "SELECT byte_offset, pending FROM ingest_offsets WHERE path = ?1",
+                "SELECT byte_offset, pending, fingerprint FROM ingest_offsets WHERE path = ?1",
                 [path.display().to_string()],
                 |row| {
                     Ok(IngestOffset {
                         byte_offset: row.get::<_, i64>(0)? as u64,
                         pending: row.get(1)?,
+                        fingerprint: row.get(2)?,
                     })
                 },
             )
@@ -201,11 +215,18 @@ impl HistoryStore {
         Ok(value.unwrap_or(IngestOffset {
             byte_offset: 0,
             pending: String::new(),
+            fingerprint: String::new(),
         }))
     }
 
-    pub fn save_offset(&self, path: &Path, offset: u64, pending: &str) -> Result<()> {
-        self.connection.execute("INSERT INTO ingest_offsets(path, byte_offset, pending) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET byte_offset=excluded.byte_offset, pending=excluded.pending", params![path.display().to_string(), offset as i64, pending])?;
+    pub fn save_offset(
+        &self,
+        path: &Path,
+        offset: u64,
+        pending: &str,
+        fingerprint: &str,
+    ) -> Result<()> {
+        self.connection.execute("INSERT INTO ingest_offsets(path, byte_offset, pending, fingerprint) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(path) DO UPDATE SET byte_offset=excluded.byte_offset, pending=excluded.pending, fingerprint=excluded.fingerprint", params![path.display().to_string(), offset as i64, pending, fingerprint])?;
         Ok(())
     }
 }
@@ -243,22 +264,40 @@ fn row_from_sql(row: &rusqlite::Row<'_>) -> HistoryRow {
     }
 }
 
-fn migrate_columns(connection: &Connection) -> Result<()> {
-    let mut statement = connection.prepare("PRAGMA table_info(sessions)")?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+fn migrate_columns(connection: &mut Connection) -> Result<()> {
+    let tx = connection.transaction()?;
+    let columns = {
+        let mut statement = tx.prepare("PRAGMA table_info(sessions)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        columns
+    };
     if !columns.iter().any(|column| column == "cost_microusd") {
-        connection.execute(
+        tx.execute(
             "ALTER TABLE sessions ADD COLUMN cost_microusd INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
-        connection.execute("UPDATE sessions SET cost_microusd = CAST(ROUND(cost_usd * 1000000.0) AS INTEGER) WHERE cost_microusd = 0 AND cost_usd != 0", [])?;
+        tx.execute("UPDATE sessions SET cost_microusd = CAST(ROUND(cost_usd * 1000000.0) AS INTEGER) WHERE cost_microusd = 0 AND cost_usd != 0", [])?;
     }
     if !columns.iter().any(|column| column == "pricing_source") {
-        connection.execute("ALTER TABLE sessions ADD COLUMN pricing_source TEXT", [])?;
+        tx.execute("ALTER TABLE sessions ADD COLUMN pricing_source TEXT", [])?;
     }
-    connection.execute("UPDATE schema_meta SET value = '3' WHERE key = 'schema_version' AND CAST(value AS INTEGER) < 3", [])?;
+    let offset_columns = {
+        let mut statement = tx.prepare("PRAGMA table_info(ingest_offsets)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        columns
+    };
+    if !offset_columns.iter().any(|column| column == "fingerprint") {
+        tx.execute(
+            "ALTER TABLE ingest_offsets ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    tx.execute("UPDATE schema_meta SET value = '3' WHERE key = 'schema_version' AND CAST(value AS INTEGER) < 3", [])?;
+    tx.commit()?;
     Ok(())
 }
 

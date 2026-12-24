@@ -471,9 +471,6 @@ fn watch_once(
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
-        if !store.file_changed(&file, metadata.len(), modified_ns)? {
-            continue;
-        }
         if otlp
             && matches!(
                 file.extension().and_then(|extension| extension.to_str()),
@@ -484,6 +481,9 @@ fn watch_once(
                 imported += 1;
             }
             store.mark_file_ingested(&file, metadata.len(), modified_ns)?;
+            continue;
+        }
+        if !store.file_changed(&file, metadata.len(), modified_ns)? {
             continue;
         }
         let loaded = if otlp {
@@ -519,7 +519,18 @@ fn ingest_otel_jsonl_incremental(
     if metadata.len() < state.byte_offset {
         state.byte_offset = 0;
         state.pending.clear();
+        state.fingerprint.clear();
     }
+    let current_anchor = file_anchor(path, state.byte_offset)?;
+    let prefix_changed = !state.fingerprint.is_empty() && state.fingerprint != current_anchor;
+    let pending_changed = !state.pending.is_empty()
+        && !pending_matches_file(path, state.byte_offset, &state.pending)?;
+    if prefix_changed || pending_changed {
+        state.byte_offset = 0;
+        state.pending.clear();
+        state.fingerprint.clear();
+    }
+    let event_identity = file_identity(path, metadata.len())?;
     let mut file = File::open(path)?;
     let read_offset = state.byte_offset + state.pending.len() as u64;
     file.seek(SeekFrom::Start(read_offset))?;
@@ -555,11 +566,12 @@ fn ingest_otel_jsonl_incremental(
             continue;
         }
         let text = String::from_utf8_lossy(line);
-        match contextguard::load_otel_text(&text, &format!("{}#{}", path.display(), line_start)) {
+        let event_source = format!("{}#{}#{}", path.display(), event_identity, line_start);
+        match contextguard::load_otel_text(&text, &event_source) {
             Ok(mut sessions) => {
                 for session in &mut sessions {
-                    session.id = format!("{}@{}", session.id, line_start);
-                    session.source = format!("{}#{}", path.display(), line_start);
+                    session.id = format!("{}@{}@{}", session.id, event_identity, line_start);
+                    session.source = event_source.clone();
                 }
                 let report = analyze(sessions, config);
                 store.ingest(&report)?;
@@ -579,8 +591,48 @@ fn ingest_otel_jsonl_incremental(
         pending.clear();
     }
     let new_offset = file_end.saturating_sub(pending.len() as u64);
-    store.save_offset(path, new_offset, &pending)?;
+    let new_fingerprint = file_anchor(path, new_offset)?;
+    store.save_offset(path, new_offset, &pending, &new_fingerprint)?;
     Ok(imported)
+}
+
+fn file_anchor(path: &Path, offset: u64) -> Result<String> {
+    use std::hash::{Hash, Hasher};
+    let mut file = File::open(path)?;
+    let mut bytes = Vec::new();
+    let prefix_len = offset.min(128) as usize;
+    let mut prefix = vec![0_u8; prefix_len];
+    file.read_exact(&mut prefix)?;
+    bytes.extend_from_slice(&prefix);
+    if offset > 128 {
+        file.seek(SeekFrom::Start(offset - 128))?;
+        let mut tail = vec![0_u8; 128];
+        file.read_exact(&mut tail)?;
+        bytes.extend_from_slice(&tail);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    offset.hash(&mut hasher);
+    bytes.hash(&mut hasher);
+    Ok(format!("{offset}:{:016x}", hasher.finish()))
+}
+
+fn file_identity(path: &Path, size: u64) -> Result<String> {
+    use std::hash::{Hash, Hasher};
+    let mut file = File::open(path)?;
+    let mut bytes = vec![0_u8; size.min(256) as usize];
+    file.read_exact(&mut bytes)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    size.hash(&mut hasher);
+    bytes.hash(&mut hasher);
+    Ok(format!("{size}:{:016x}", hasher.finish()))
+}
+
+fn pending_matches_file(path: &Path, offset: u64, pending: &str) -> Result<bool> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0_u8; pending.len()];
+    let read = file.read(&mut bytes)?;
+    Ok(read == pending.len() && bytes == pending.as_bytes())
 }
 
 fn input_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
