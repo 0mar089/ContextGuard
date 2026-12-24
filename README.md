@@ -1,0 +1,151 @@
+# ContextGuard
+
+Understand and control your AI coding context.
+
+ContextGuard is a local-first CLI for inspecting coding-agent sessions, comparing token usage with context windows, estimating costs from an explicit local price catalog, and surfacing budget or telemetry diagnostics. It does not require an API key, a hosted dashboard, or a local model.
+
+## Why it exists
+
+Coding agents expose different slices of their usage data. Some report tokens, some emit OpenTelemetry, and some keep session data in private or changing formats. ContextGuard gives those signals a common, privacy-conscious report without becoming another agent or routing prompts through a service.
+
+The first release is intentionally conservative: observed values are distinguished from estimates, unknown prices stay unknown, and unsupported agent internals are not guessed.
+
+## Quick start
+
+```bash
+cargo run -- demo
+cargo run -- demo --format json
+cargo run -- demo --format markdown
+```
+
+Example output:
+
+```text
+ContextGuard — AI coding context report
+
+Sessions: 2  |  Input: 47300  |  Output: 11000  |  Cost: $0.0000
+
+  ContextGuard demo   demo-coder            22600 tokens  17.7% context    cost unknown
+    [warning] unknown-pricing: No local price profile for demo-coder
+  ContextGuard demo   demo-coder            35700 tokens  55.8% context    cost unknown
+    [warning] unknown-pricing: No local price profile for demo-coder
+    [info] estimated-usage: Token usage is not provider-reported exact usage
+```
+
+Demo data is fictional and deterministic. It is never presented as provider usage.
+
+## Installation
+
+With Rust 1.80 or newer:
+
+```bash
+git clone git@github.com:0mar089/ContextGuard.git
+cd ContextGuard
+cargo install --path . --locked
+```
+
+The repository currently has no release binaries; `cargo install` is the reproducible development installation.
+
+## Commands
+
+```text
+contextguard scan [--path PATH] [--config FILE] [--format terminal|json|markdown]
+contextguard analyze FILE_OR_DIRECTORY... [--config FILE] [--format ...]
+contextguard demo [--format terminal|json|markdown]
+contextguard doctor [--config FILE]
+contextguard init [--path FILE]
+```
+
+`scan` checks `.contextguard/sessions` in the current project and known local directories. It never recursively scans the home directory, uploads data, or modifies an agent configuration. `analyze` reads explicit JSON files or one-level directories of JSON files.
+
+## Session schema
+
+The current stable input is a single JSON object per file:
+
+```json
+{
+  "id": "session-001",
+  "agent": "my-agent",
+  "provider": "openai-compatible",
+  "model": "my-model",
+  "started_at": "2026-01-15T09:00:00Z",
+  "context_window": 128000,
+  "usage": {
+    "input_tokens": 12000,
+    "output_tokens": 2400,
+    "cached_input_tokens": 3000,
+    "reasoning_tokens": 0,
+    "measurement": "Exact"
+  },
+  "requests": 4,
+  "source": "provider export"
+}
+```
+
+`Exact`, `Estimated`, and `Unknown` are deliberate provenance labels. A context utilization percentage is only shown when a context window is supplied; it is not a claim about a provider's usable budget.
+
+## Pricing and budgets
+
+Run `contextguard init` to create a local TOML catalog. Prices are USD per million tokens and are never silently fetched or refreshed. A missing model price produces an explicit diagnostic and an unknown cost. This avoids turning stale pricing into a false invoice.
+
+```toml
+schema_version = 1
+
+[[prices]]
+provider = "openai-compatible"
+model = "my-model"
+input_per_million = 2.00
+output_per_million = 8.00
+cached_input_per_million = 0.20
+
+[budget]
+warning_percent = 80
+session_usd = 1.00
+```
+
+The first release validates and reports budgets; it does not block requests sent by an agent that ContextGuard does not control.
+
+## Integrations
+
+| Source | Current status | Exact tokens | Context window | Notes |
+|---|---|---:|---:|---|
+| ContextGuard JSON | Stable | If supplied | If supplied | Versioned normalized input |
+| OpenTelemetry GenAI export | Planned | Intended | Usually absent | Align with semantic conventions before claiming support |
+| Gemini CLI local telemetry | Planned | Depends on export | Depends on export | Officially supports local file telemetry |
+| Claude Code / Cline / Cursor | Experimental research | Varies | Varies | Private storage formats are not treated as stable APIs |
+
+## Privacy and security
+
+Core operation is offline. ContextGuard stores no prompts or source code, does not make network calls, does not delete session data, refuses to overwrite an existing config with `init`, and reports file parse errors without echoing file contents. Integrations will be opt-in and documented by the files they read. See [SECURITY.md](SECURITY.md) and [docs/PRIVACY.md](docs/PRIVACY.md).
+
+## Development
+
+```bash
+cargo fmt -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo run -- demo
+```
+
+The test suite is deterministic and has no model or provider dependency. Fixtures and integration tests will be expanded as adapters become stable enough to support.
+
+## Documentation
+
+- [Getting started](docs/GETTING_STARTED.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Data model](docs/DATA_MODEL.md)
+- [Configuration](docs/CONFIGURATION.md)
+- [Integrations](docs/INTEGRATIONS.md)
+- [Pricing](docs/PRICING.md)
+- [Security](docs/SECURITY.md)
+- [Research](docs/research/ECOSYSTEM_RESEARCH.md)
+- [Competitive analysis](docs/research/COMPETITIVE_ANALYSIS.md)
+- [Roadmap](docs/ROADMAP.md)
+
+## Status and roadmap
+
+This is the v0.1 foundation: normalized JSON sessions, deterministic demo mode, cost calculation, diagnostics, JSON/Markdown output, configuration, and tests. Next priorities are a versioned OpenTelemetry file adapter, safe agent discovery fixtures, historical aggregation, and CI policy checks.
+
+## Contributing and license
+
+Contributions should preserve provenance and privacy guarantees. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). ContextGuard is released under the [MIT License](LICENSE).
