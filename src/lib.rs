@@ -7,6 +7,8 @@ use std::{
 
 pub mod storage;
 
+const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub enum Measurement {
     Exact,
@@ -15,7 +17,7 @@ pub enum Measurement {
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -23,7 +25,36 @@ pub struct Usage {
     pub cached_input_tokens: u64,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    #[serde(default = "default_true")]
+    pub input_tokens_known: bool,
+    #[serde(default = "default_true")]
+    pub output_tokens_known: bool,
+    #[serde(default = "default_false")]
+    pub cached_input_tokens_known: bool,
     pub measurement: Measurement,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_false() -> bool {
+    false
+}
+
+impl Default for Usage {
+    fn default() -> Self {
+        Self {
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+            input_tokens_known: true,
+            output_tokens_known: true,
+            cached_input_tokens_known: false,
+            measurement: Measurement::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +85,8 @@ pub struct Price {
     pub output_per_million: f64,
     #[serde(default)]
     pub cached_input_per_million: Option<f64>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +138,8 @@ pub struct Config {
     pub budget: Budget,
     #[serde(default)]
     pub session_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub pricing_catalog_version: Option<String>,
 }
 
 fn default_schema() -> u32 {
@@ -118,6 +153,7 @@ impl Default for Config {
             prices: Vec::new(),
             budget: Budget::default(),
             session_paths: Vec::new(),
+            pricing_catalog_version: None,
         }
     }
 }
@@ -129,6 +165,9 @@ pub struct CostBreakdown {
     pub cached_input_usd: f64,
     pub total_usd: f64,
     pub priced: bool,
+    pub usage_complete: bool,
+    pub cost_microusd: i64,
+    pub pricing_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,8 +246,7 @@ pub fn load_sessions(paths: &[PathBuf]) -> Result<Vec<Session>> {
     }
     let mut sessions = Vec::new();
     for file in files {
-        let text = fs::read_to_string(&file)
-            .with_context(|| format!("reading session {}", file.display()))?;
+        let text = read_bounded_text(&file, "session")?;
         let mut session: Session = serde_json::from_str(&text)
             .with_context(|| format!("parsing session {}", file.display()))?;
         if session.source.is_empty() {
@@ -227,8 +265,7 @@ pub fn load_sessions(paths: &[PathBuf]) -> Result<Vec<Session>> {
 pub fn load_otel_sessions(paths: &[PathBuf]) -> Result<Vec<Session>> {
     let mut sessions = Vec::new();
     for path in paths {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("reading OpenTelemetry export {}", path.display()))?;
+        let text = read_bounded_text(path, "OpenTelemetry export")?;
         let values = parse_json_documents(&text)
             .with_context(|| format!("parsing OpenTelemetry export {}", path.display()))?;
         for value in values {
@@ -239,6 +276,20 @@ pub fn load_otel_sessions(paths: &[PathBuf]) -> Result<Vec<Session>> {
         }
     }
     Ok(sessions)
+}
+
+fn read_bounded_text(path: &Path, kind: &str) -> Result<String> {
+    let size = fs::metadata(path)
+        .with_context(|| format!("stat {kind} {}", path.display()))?
+        .len();
+    if size > MAX_INPUT_BYTES {
+        anyhow::bail!(
+            "refusing {kind} larger than {} MiB: {}",
+            MAX_INPUT_BYTES / (1024 * 1024),
+            path.display()
+        )
+    }
+    fs::read_to_string(path).with_context(|| format!("reading {kind} {}", path.display()))
 }
 
 fn parse_json_documents(text: &str) -> Result<Vec<serde_json::Value>> {
@@ -348,13 +399,26 @@ fn otel_sessions_from_value(value: &serde_json::Value, source: &str) -> Vec<Sess
                 output_tokens: 0,
                 cached_input_tokens: 0,
                 reasoning_tokens: 0,
+                input_tokens_known: false,
+                output_tokens_known: false,
+                cached_input_tokens_known: false,
                 measurement: Measurement::Unknown,
             },
             requests: 0,
             project: resource_attrs.get("deployment.environment.name").cloned(),
             source: source.into(),
         });
+        let first_span = entry.requests == 0;
         entry.requests += 1;
+        if first_span {
+            entry.usage.input_tokens_known = input.is_some();
+            entry.usage.output_tokens_known = output.is_some();
+            entry.usage.cached_input_tokens_known = cached.is_some();
+        } else {
+            entry.usage.input_tokens_known &= input.is_some();
+            entry.usage.output_tokens_known &= output.is_some();
+            entry.usage.cached_input_tokens_known &= cached.is_some();
+        }
         entry.usage.input_tokens += input.unwrap_or(0);
         entry.usage.output_tokens += output.unwrap_or(0);
         entry.usage.cached_input_tokens += cached.unwrap_or(0);
@@ -432,6 +496,9 @@ pub fn discover_paths(root: Option<&Path>) -> Vec<PathBuf> {
 }
 
 pub fn calculate_cost(session: &Session, price: Option<&Price>) -> CostBreakdown {
+    let usage_complete = session.usage.input_tokens_known
+        && session.usage.output_tokens_known
+        && session.usage.cached_input_tokens_known;
     let Some(price) = price else {
         return CostBreakdown {
             input_usd: 0.0,
@@ -439,20 +506,48 @@ pub fn calculate_cost(session: &Session, price: Option<&Price>) -> CostBreakdown
             cached_input_usd: 0.0,
             total_usd: 0.0,
             priced: false,
+            usage_complete,
+            cost_microusd: 0,
+            pricing_source: None,
         };
     };
-    let input = session.usage.input_tokens as f64 / 1_000_000.0 * price.input_per_million;
-    let output = session.usage.output_tokens as f64 / 1_000_000.0 * price.output_per_million;
-    let cached = session.usage.cached_input_tokens as f64 / 1_000_000.0
-        * price
-            .cached_input_per_million
-            .unwrap_or(price.input_per_million);
+    let input_micros = if session.usage.input_tokens_known {
+        (session.usage.input_tokens as f64 * price.input_per_million).round() as i64
+    } else {
+        0
+    };
+    let output_micros = if session.usage.output_tokens_known {
+        (session.usage.output_tokens as f64 * price.output_per_million).round() as i64
+    } else {
+        0
+    };
+    let cached_micros = if session.usage.cached_input_tokens_known {
+        (session.usage.cached_input_tokens as f64
+            * price
+                .cached_input_per_million
+                .unwrap_or(price.input_per_million))
+        .round() as i64
+    } else {
+        0
+    };
+    let cost_microusd = input_micros + output_micros + cached_micros;
+    let input = input_micros as f64 / 1_000_000.0;
+    let output = output_micros as f64 / 1_000_000.0;
+    let cached = cached_micros as f64 / 1_000_000.0;
     CostBreakdown {
         input_usd: input,
         output_usd: output,
         cached_input_usd: cached,
         total_usd: input + output + cached,
         priced: true,
+        usage_complete,
+        cost_microusd,
+        pricing_source: Some(
+            price
+                .source
+                .clone()
+                .unwrap_or_else(|| "local-config".into()),
+        ),
     }
 }
 
@@ -465,10 +560,21 @@ pub fn analyze(sessions: Vec<Session>, config: &Config) -> AnalysisReport {
             .iter()
             .find(|p| p.provider == session.provider && p.model == session.model)
             .or_else(|| config.prices.iter().find(|p| p.model == session.model));
-        let cost = calculate_cost(&session, price);
-        let utilization = session.context_window.filter(|w| *w > 0).map(|w| {
-            ((session.usage.input_tokens + session.usage.output_tokens) as f64 / w as f64) * 100.0
-        });
+        let mut cost = calculate_cost(&session, price);
+        if cost.priced && cost.pricing_source.as_deref() == Some("local-config") {
+            if let Some(version) = &config.pricing_catalog_version {
+                cost.pricing_source = Some(format!("catalog:{version}"));
+            }
+        }
+        let utilization = session
+            .context_window
+            .filter(|w| {
+                *w > 0 && session.usage.input_tokens_known && session.usage.output_tokens_known
+            })
+            .map(|w| {
+                ((session.usage.input_tokens + session.usage.output_tokens) as f64 / w as f64)
+                    * 100.0
+            });
         let mut local = Vec::new();
         if !cost.priced {
             local.push(Diagnostic {
@@ -490,6 +596,16 @@ pub fn analyze(sessions: Vec<Session>, config: &Config) -> AnalysisReport {
                 remediation:
                     "Prefer an adapter that provides usage fields or OpenTelemetry GenAI metrics."
                         .into(),
+                confirmed: true,
+            });
+        }
+        if !cost.usage_complete {
+            local.push(Diagnostic {
+                severity: "warning".into(),
+                code: "incomplete-usage".into(),
+                message: "One or more token categories were absent from the source".into(),
+                evidence: format!("input_known={}, output_known={}, cached_input_known={}", session.usage.input_tokens_known, session.usage.output_tokens_known, session.usage.cached_input_tokens_known),
+                remediation: "Treat cost and utilization as partial until the source exports all token categories.".into(),
                 confirmed: true,
             });
         }
@@ -575,6 +691,20 @@ pub fn analyze(sessions: Vec<Session>, config: &Config) -> AnalysisReport {
         &project_totals,
         &config.budget.project_usd,
     );
+    let mut baseline_costs: Vec<f64> = reports
+        .iter()
+        .filter(|item| item.cost.priced && item.cost.usage_complete && item.cost.total_usd > 0.0)
+        .map(|item| item.cost.total_usd)
+        .collect();
+    if baseline_costs.len() >= 3 {
+        baseline_costs.sort_by(f64::total_cmp);
+        let median = baseline_costs[baseline_costs.len() / 2];
+        for item in &mut reports {
+            if item.cost.priced && item.cost.usage_complete && item.cost.total_usd > median * 3.0 {
+                item.diagnostics.push(Diagnostic { severity: "warning".into(), code: "cost-anomaly".into(), message: "Session cost is unusually high compared with this report's median".into(), evidence: format!("cost=${:.6}, median=${median:.6}, ratio={:.2}x", item.cost.total_usd, item.cost.total_usd / median), remediation: "Inspect the session's model, token volume, and repeated requests before changing policy.".into(), confirmed: false });
+            }
+        }
+    }
     AnalysisReport {
         schema_version: 1,
         sessions: reports,
@@ -626,8 +756,10 @@ pub fn markdown(report: &AnalysisReport) -> String {
             r.session.model,
             usage,
             context,
-            if r.cost.priced {
+            if r.cost.priced && r.cost.usage_complete {
                 format!("${:.4}", r.cost.total_usd)
+            } else if r.cost.priced {
+                format!("partial ${:.4}", r.cost.total_usd)
             } else {
                 "unknown".into()
             }
@@ -660,6 +792,9 @@ pub fn demo_sessions() -> Vec<Session> {
                 output_tokens: 4_200,
                 cached_input_tokens: 2_000,
                 reasoning_tokens: 0,
+                input_tokens_known: true,
+                output_tokens_known: true,
+                cached_input_tokens_known: true,
                 measurement: Measurement::Exact,
             },
             requests: 6,
@@ -679,6 +814,9 @@ pub fn demo_sessions() -> Vec<Session> {
                 output_tokens: 6_800,
                 cached_input_tokens: 0,
                 reasoning_tokens: 1_200,
+                input_tokens_known: true,
+                output_tokens_known: true,
+                cached_input_tokens_known: true,
                 measurement: Measurement::Estimated,
             },
             requests: 14,
@@ -700,6 +838,7 @@ mod tests {
             input_per_million: 10.0,
             output_per_million: 30.0,
             cached_input_per_million: Some(1.0),
+            source: Some("unit-test-catalog".into()),
         };
         let c = calculate_cost(s, Some(&p));
         assert!((c.total_usd - 0.312).abs() < 0.0001);
@@ -726,6 +865,7 @@ mod tests {
             input_per_million: 10.0,
             output_per_million: 30.0,
             cached_input_per_million: Some(1.0),
+            source: Some("unit-test-catalog".into()),
         });
         config
             .budget
@@ -736,5 +876,27 @@ mod tests {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.code == "provider-budget-exceeded"));
+    }
+    #[test]
+    fn high_cost_session_gets_transparent_anomaly_evidence() {
+        let mut sessions = demo_sessions();
+        let mut high = sessions[0].clone();
+        high.id = "demo-high".into();
+        high.usage.input_tokens = 500_000;
+        sessions.push(high);
+        let mut config = Config::default();
+        config.prices.push(Price {
+            provider: "openai-compatible".into(),
+            model: "demo-coder".into(),
+            input_per_million: 10.0,
+            output_per_million: 30.0,
+            cached_input_per_million: Some(1.0),
+            source: Some("unit-test-catalog".into()),
+        });
+        let report = analyze(sessions, &config);
+        assert!(report.sessions.iter().any(|item| item
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "cost-anomaly" && !diagnostic.confirmed)));
     }
 }

@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{generate, Shell};
 use contextguard::{
     analyze, default_config_path, default_history_path, demo_sessions, discover_paths, load_config,
     load_otel_sessions, load_sessions, markdown,
-    storage::{AggregateRow, HistoryRow, HistoryStore},
+    storage::{AggregateRow, DatabaseStatus, HistoryRow, HistoryStore},
 };
 use std::{
     fs,
@@ -71,7 +72,7 @@ enum Commands {
         #[arg(long, default_value = "terminal")]
         format: String,
     },
-    /// Aggregate historical usage by project, provider, model, or day.
+    /// Aggregate historical usage by project, provider, model, agent, or day.
     Stats {
         #[arg(long)]
         db: Option<PathBuf>,
@@ -102,6 +103,13 @@ enum Commands {
         #[arg(long)]
         once: bool,
     },
+    /// Inspect or export the local SQLite database.
+    Db {
+        #[command(subcommand)]
+        command: DbCommands,
+    },
+    /// Generate shell completion scripts.
+    Completions { shell: Shell },
     /// Run a deterministic fictional session and show the full report.
     Demo {
         #[arg(long, default_value = "terminal")]
@@ -118,6 +126,24 @@ enum Commands {
     Init {
         #[arg(long)]
         path: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbCommands {
+    /// Show schema and record counts.
+    Status {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value = "terminal")]
+        format: String,
+    },
+    /// Export stored session metadata as JSON.
+    Export {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value_t = 10000)]
+        limit: u32,
     },
 }
 
@@ -189,12 +215,35 @@ fn run() -> Result<ExitCode> {
             interval,
             once,
         } => watch(path, config.as_deref(), db.as_deref(), otlp, interval, once),
+        Commands::Db { command } => match command {
+            DbCommands::Status { db, format } => db_status(db.as_deref(), &format),
+            DbCommands::Export { db, limit } => show_history(db.as_deref(), limit, "json"),
+        },
+        Commands::Completions { shell } => {
+            let mut command = Cli::command();
+            generate(shell, &mut command, "contextguard", &mut std::io::stdout());
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Demo { format, config } => {
             report(demo_sessions(), config.as_deref(), Some(&format))
         }
         Commands::Doctor { config } => doctor(config.as_deref()),
         Commands::Init { path } => init_config(path),
     }
+}
+
+fn db_status(db_path: Option<&Path>, format: &str) -> Result<ExitCode> {
+    let store = history_store(db_path)?;
+    let status: DatabaseStatus = store.status()?;
+    if format == "json" {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        println!(
+            "ContextGuard database\n  schema: {}\n  sessions: {}\n  tracked files: {}",
+            status.schema_version, status.sessions, status.tracked_files
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn history_store(path: Option<&Path>) -> Result<HistoryStore> {
@@ -422,8 +471,10 @@ fn print_terminal(report: &contextguard::AnalysisReport) {
             .utilization_percent
             .map(|p| format!("{p:.1}% context"))
             .unwrap_or_else(|| "context unknown".into());
-        let cost = if r.cost.priced {
+        let cost = if r.cost.priced && r.cost.usage_complete {
             format!("${:.4}", r.cost.total_usd)
+        } else if r.cost.priced {
+            format!("partial ${:.4}", r.cost.total_usd)
         } else {
             "cost unknown".into()
         };

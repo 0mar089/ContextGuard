@@ -1,3 +1,4 @@
+use rusqlite::Connection;
 use std::{
     env, fs,
     process::Command,
@@ -86,6 +87,7 @@ fn otlp_adapter_aggregates_genai_usage_without_prompt_content() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("\"input_tokens\": 100"));
     assert!(stdout.contains("\"output_tokens\": 25"));
+    assert!(stdout.contains("incomplete-usage"));
     assert!(!stdout.contains("must not appear"));
 }
 
@@ -159,4 +161,26 @@ fn watch_once_ingests_explicit_files() {
         .unwrap();
     let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(history.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn database_status_migrates_v1_schema() {
+    let dir = tempdir();
+    let db = dir.join("legacy.db");
+    let connection = Connection::open(&db).unwrap();
+    connection.execute_batch("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO schema_meta VALUES ('schema_version','1'); CREATE TABLE sessions (session_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, project TEXT, started_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, priced INTEGER NOT NULL, utilization_percent REAL, measurement TEXT NOT NULL, source TEXT NOT NULL, observed_at TEXT NOT NULL); CREATE TABLE ingest_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL);").unwrap();
+    let output = command()
+        .args([
+            "db",
+            "status",
+            "--db",
+            db.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["schema_version"], 2);
 }

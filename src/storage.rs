@@ -16,7 +16,9 @@ pub struct HistoryRow {
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
     pub cost_usd: f64,
+    pub cost_microusd: i64,
     pub priced: bool,
+    pub pricing_source: Option<String>,
     pub utilization_percent: Option<f64>,
     pub measurement: String,
     pub source: String,
@@ -31,6 +33,13 @@ pub struct AggregateRow {
     pub cost_usd: f64,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DatabaseStatus {
+    pub schema_version: u32,
+    pub sessions: u64,
+    pub tracked_files: u64,
+}
+
 pub struct HistoryStore {
     connection: Connection,
 }
@@ -43,7 +52,8 @@ impl HistoryStore {
         }
         let connection = Connection::open(path)
             .with_context(|| format!("opening history database {}", path.display()))?;
-        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1'); CREATE TABLE IF NOT EXISTS sessions (session_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, project TEXT, started_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, priced INTEGER NOT NULL, utilization_percent REAL, measurement TEXT NOT NULL, source TEXT NOT NULL, observed_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at); CREATE INDEX IF NOT EXISTS idx_sessions_provider_model ON sessions(provider, model); CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project); CREATE TABLE IF NOT EXISTS ingest_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL); ")?;
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1'); CREATE TABLE IF NOT EXISTS sessions (session_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, project TEXT, started_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, cost_microusd INTEGER NOT NULL DEFAULT 0, priced INTEGER NOT NULL, pricing_source TEXT, utilization_percent REAL, measurement TEXT NOT NULL, source TEXT NOT NULL, observed_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at); CREATE INDEX IF NOT EXISTS idx_sessions_provider_model ON sessions(provider, model); CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project); CREATE TABLE IF NOT EXISTS ingest_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL); ")?;
+        migrate_columns(&connection)?;
         Ok(Self { connection })
     }
 
@@ -59,11 +69,38 @@ impl HistoryStore {
     }
 
     pub fn history(&self, limit: u32) -> Result<Vec<HistoryRow>> {
-        let mut statement = self.connection.prepare("SELECT session_id, agent, provider, model, project, started_at, input_tokens, output_tokens, cached_input_tokens, cost_usd, priced, utilization_percent, measurement, source FROM sessions ORDER BY started_at DESC LIMIT ?1")?;
+        let mut statement = self.connection.prepare("SELECT session_id, agent, provider, model, project, started_at, input_tokens, output_tokens, cached_input_tokens, cost_usd, cost_microusd, priced, pricing_source, utilization_percent, measurement, source FROM sessions ORDER BY started_at DESC LIMIT ?1")?;
         let rows = statement
             .query_map([limit], |row| Ok(row_from_sql(row)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn status(&self) -> Result<DatabaseStatus> {
+        let schema_version = self
+            .connection
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?
+            .parse()
+            .unwrap_or(0);
+        let sessions = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })? as u64;
+        let tracked_files =
+            self.connection
+                .query_row("SELECT COUNT(*) FROM ingest_files", [], |row| {
+                    row.get::<_, i64>(0)
+                })? as u64;
+        Ok(DatabaseStatus {
+            schema_version,
+            sessions,
+            tracked_files,
+        })
     }
 
     pub fn aggregates(&self, dimension: &str) -> Result<Vec<AggregateRow>> {
@@ -71,10 +108,11 @@ impl HistoryStore {
             "project" => "COALESCE(project, '(unknown project)')",
             "provider" => "provider",
             "model" => "model",
+            "agent" => "agent",
             "day" => "substr(started_at, 1, 10)",
             _ => anyhow::bail!("unsupported stats dimension `{dimension}`"),
         };
-        let query = format!("SELECT {column}, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) FROM sessions GROUP BY {column} ORDER BY cost_usd DESC, {column} ASC");
+        let query = format!("SELECT {column}, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_microusd),0) / 1000000.0 FROM sessions GROUP BY {column} ORDER BY SUM(cost_microusd) DESC, {column} ASC");
         let mut statement = self.connection.prepare(&query)?;
         let rows = statement
             .query_map([], |row| {
@@ -116,7 +154,7 @@ fn insert_session(connection: &rusqlite::Transaction<'_>, item: &SessionReport) 
         Measurement::Estimated => "estimated",
         Measurement::Unknown => "unknown",
     };
-    connection.execute("INSERT INTO sessions(session_key, session_id, agent, provider, model, project, started_at, input_tokens, output_tokens, cached_input_tokens, cost_usd, priced, utilization_percent, measurement, source, observed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,datetime('now')) ON CONFLICT(session_key) DO UPDATE SET input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens, cached_input_tokens=excluded.cached_input_tokens, cost_usd=excluded.cost_usd, priced=excluded.priced, utilization_percent=excluded.utilization_percent, measurement=excluded.measurement, observed_at=excluded.observed_at", params![key, session.id, session.agent, session.provider, session.model, session.project, session.started_at, session.usage.input_tokens as i64, session.usage.output_tokens as i64, session.usage.cached_input_tokens as i64, item.cost.total_usd, item.cost.priced as i64, item.utilization_percent, measurement, session.source])?;
+    connection.execute("INSERT INTO sessions(session_key, session_id, agent, provider, model, project, started_at, input_tokens, output_tokens, cached_input_tokens, cost_usd, cost_microusd, priced, pricing_source, utilization_percent, measurement, source, observed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,datetime('now')) ON CONFLICT(session_key) DO UPDATE SET input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens, cached_input_tokens=excluded.cached_input_tokens, cost_usd=excluded.cost_usd, cost_microusd=excluded.cost_microusd, priced=excluded.priced, pricing_source=excluded.pricing_source, utilization_percent=excluded.utilization_percent, measurement=excluded.measurement, observed_at=excluded.observed_at", params![key, session.id, session.agent, session.provider, session.model, session.project, session.started_at, session.usage.input_tokens as i64, session.usage.output_tokens as i64, session.usage.cached_input_tokens as i64, item.cost.total_usd, item.cost.cost_microusd, item.cost.priced as i64, item.cost.pricing_source, item.utilization_percent, measurement, session.source])?;
     Ok(())
 }
 
@@ -132,11 +170,32 @@ fn row_from_sql(row: &rusqlite::Row<'_>) -> HistoryRow {
         output_tokens: row.get::<_, i64>(7).unwrap_or_default() as u64,
         cached_input_tokens: row.get::<_, i64>(8).unwrap_or_default() as u64,
         cost_usd: row.get(9).unwrap_or_default(),
-        priced: row.get::<_, i64>(10).unwrap_or_default() != 0,
-        utilization_percent: row.get(11).unwrap_or_default(),
-        measurement: row.get(12).unwrap_or_default(),
-        source: row.get(13).unwrap_or_default(),
+        cost_microusd: row.get(10).unwrap_or_default(),
+        priced: row.get::<_, i64>(11).unwrap_or_default() != 0,
+        pricing_source: row.get(12).unwrap_or_default(),
+        utilization_percent: row.get(13).unwrap_or_default(),
+        measurement: row.get(14).unwrap_or_default(),
+        source: row.get(15).unwrap_or_default(),
     }
+}
+
+fn migrate_columns(connection: &Connection) -> Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(sessions)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|column| column == "cost_microusd") {
+        connection.execute(
+            "ALTER TABLE sessions ADD COLUMN cost_microusd INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        connection.execute("UPDATE sessions SET cost_microusd = CAST(ROUND(cost_usd * 1000000.0) AS INTEGER) WHERE cost_microusd = 0 AND cost_usd != 0", [])?;
+    }
+    if !columns.iter().any(|column| column == "pricing_source") {
+        connection.execute("ALTER TABLE sessions ADD COLUMN pricing_source TEXT", [])?;
+    }
+    connection.execute("UPDATE schema_meta SET value = '2' WHERE key = 'schema_version' AND CAST(value AS INTEGER) < 2", [])?;
+    Ok(())
 }
 
 trait OptionalRow<T> {
