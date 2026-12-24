@@ -1,0 +1,153 @@
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection};
+use std::path::Path;
+
+use crate::{AnalysisReport, Measurement, SessionReport};
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HistoryRow {
+    pub session_id: String,
+    pub agent: String,
+    pub provider: String,
+    pub model: String,
+    pub project: Option<String>,
+    pub started_at: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cost_usd: f64,
+    pub priced: bool,
+    pub utilization_percent: Option<f64>,
+    pub measurement: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AggregateRow {
+    pub key: String,
+    pub sessions: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+pub struct HistoryStore {
+    connection: Connection,
+}
+
+impl HistoryStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating history directory {}", parent.display()))?;
+        }
+        let connection = Connection::open(path)
+            .with_context(|| format!("opening history database {}", path.display()))?;
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1'); CREATE TABLE IF NOT EXISTS sessions (session_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, project TEXT, started_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, priced INTEGER NOT NULL, utilization_percent REAL, measurement TEXT NOT NULL, source TEXT NOT NULL, observed_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at); CREATE INDEX IF NOT EXISTS idx_sessions_provider_model ON sessions(provider, model); CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project); CREATE TABLE IF NOT EXISTS ingest_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL); ")?;
+        Ok(Self { connection })
+    }
+
+    pub fn ingest(&mut self, report: &AnalysisReport) -> Result<usize> {
+        let tx = self.connection.transaction()?;
+        let mut count = 0;
+        for item in &report.sessions {
+            insert_session(&tx, item)?;
+            count += 1;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn history(&self, limit: u32) -> Result<Vec<HistoryRow>> {
+        let mut statement = self.connection.prepare("SELECT session_id, agent, provider, model, project, started_at, input_tokens, output_tokens, cached_input_tokens, cost_usd, priced, utilization_percent, measurement, source FROM sessions ORDER BY started_at DESC LIMIT ?1")?;
+        let rows = statement
+            .query_map([limit], |row| Ok(row_from_sql(row)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn aggregates(&self, dimension: &str) -> Result<Vec<AggregateRow>> {
+        let column = match dimension {
+            "project" => "COALESCE(project, '(unknown project)')",
+            "provider" => "provider",
+            "model" => "model",
+            "day" => "substr(started_at, 1, 10)",
+            _ => anyhow::bail!("unsupported stats dimension `{dimension}`"),
+        };
+        let query = format!("SELECT {column}, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) FROM sessions GROUP BY {column} ORDER BY cost_usd DESC, {column} ASC");
+        let mut statement = self.connection.prepare(&query)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(AggregateRow {
+                    key: row.get(0)?,
+                    sessions: row.get::<_, i64>(1)? as u64,
+                    input_tokens: row.get::<_, i64>(2)? as u64,
+                    output_tokens: row.get::<_, i64>(3)? as u64,
+                    cost_usd: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn file_changed(&self, path: &Path, size: u64, modified_ns: u128) -> Result<bool> {
+        let previous: Option<(u64, u128)> = self
+            .connection
+            .query_row(
+                "SELECT size, modified_ns FROM ingest_files WHERE path = ?1",
+                [path.display().to_string()],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u128)),
+            )
+            .optional()?;
+        Ok(previous != Some((size, modified_ns)))
+    }
+
+    pub fn mark_file_ingested(&self, path: &Path, size: u64, modified_ns: u128) -> Result<()> {
+        self.connection.execute("INSERT INTO ingest_files(path, size, modified_ns) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET size=excluded.size, modified_ns=excluded.modified_ns", params![path.display().to_string(), size as i64, modified_ns as i64])?;
+        Ok(())
+    }
+}
+
+fn insert_session(connection: &rusqlite::Transaction<'_>, item: &SessionReport) -> Result<()> {
+    let session = &item.session;
+    let key = format!("{}\u{1f}{}", session.source, session.id);
+    let measurement = match session.usage.measurement {
+        Measurement::Exact => "exact",
+        Measurement::Estimated => "estimated",
+        Measurement::Unknown => "unknown",
+    };
+    connection.execute("INSERT INTO sessions(session_key, session_id, agent, provider, model, project, started_at, input_tokens, output_tokens, cached_input_tokens, cost_usd, priced, utilization_percent, measurement, source, observed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,datetime('now')) ON CONFLICT(session_key) DO UPDATE SET input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens, cached_input_tokens=excluded.cached_input_tokens, cost_usd=excluded.cost_usd, priced=excluded.priced, utilization_percent=excluded.utilization_percent, measurement=excluded.measurement, observed_at=excluded.observed_at", params![key, session.id, session.agent, session.provider, session.model, session.project, session.started_at, session.usage.input_tokens as i64, session.usage.output_tokens as i64, session.usage.cached_input_tokens as i64, item.cost.total_usd, item.cost.priced as i64, item.utilization_percent, measurement, session.source])?;
+    Ok(())
+}
+
+fn row_from_sql(row: &rusqlite::Row<'_>) -> HistoryRow {
+    HistoryRow {
+        session_id: row.get(0).unwrap_or_default(),
+        agent: row.get(1).unwrap_or_default(),
+        provider: row.get(2).unwrap_or_default(),
+        model: row.get(3).unwrap_or_default(),
+        project: row.get(4).unwrap_or_default(),
+        started_at: row.get(5).unwrap_or_default(),
+        input_tokens: row.get::<_, i64>(6).unwrap_or_default() as u64,
+        output_tokens: row.get::<_, i64>(7).unwrap_or_default() as u64,
+        cached_input_tokens: row.get::<_, i64>(8).unwrap_or_default() as u64,
+        cost_usd: row.get(9).unwrap_or_default(),
+        priced: row.get::<_, i64>(10).unwrap_or_default() != 0,
+        utilization_percent: row.get(11).unwrap_or_default(),
+        measurement: row.get(12).unwrap_or_default(),
+        source: row.get(13).unwrap_or_default(),
+    }
+}
+
+trait OptionalRow<T> {
+    fn optional(self) -> rusqlite::Result<Option<T>>;
+}
+impl<T> OptionalRow<T> for rusqlite::Result<T> {
+    fn optional(self) -> rusqlite::Result<Option<T>> {
+        match self {
+            Ok(value) => Ok(Some(value)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}

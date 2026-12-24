@@ -2,7 +2,7 @@
 
 ## v0.1
 
-Normalized JSON sessions, deterministic demo data, transparent cost calculation, diagnostics, JSON/Markdown output, local configuration, and automated tests.
+Normalized JSON sessions, OpenTelemetry JSON/JSONL ingestion, deterministic demo data, transparent cost calculation, diagnostics, JSON/Markdown output, SQLite history, import/stats/history/costs commands, a polling watcher, local configuration, and automated tests.
 
 ## v0.2
 

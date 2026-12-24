@@ -17,6 +17,8 @@ cargo run -- demo
 cargo run -- demo --format json
 cargo run -- demo --format markdown
 cargo run -- otlp path/to/otlp.json --format json
+cargo run -- import path/to/session.json --db ./contextguard.db
+cargo run -- stats --db ./contextguard.db --by project
 ```
 
 Example output:
@@ -53,12 +55,36 @@ The repository currently has no release binaries; `cargo install` is the reprodu
 contextguard scan [--path PATH] [--config FILE] [--format terminal|json|markdown]
 contextguard analyze FILE_OR_DIRECTORY... [--config FILE] [--format ...]
 contextguard otlp OTLP_JSON_OR_JSONL... [--config FILE] [--format ...]
+contextguard import FILE_OR_DIRECTORY... [--db FILE] [--otlp]
+contextguard history [--db FILE] [--limit N]
+contextguard stats [--db FILE] [--by project|provider|model|day]
+contextguard costs [--db FILE]
+contextguard watch [--path PATH] [--db FILE] [--otlp] [--once]
 contextguard demo [--format terminal|json|markdown]
 contextguard doctor [--config FILE]
 contextguard init [--path FILE]
 ```
 
 `scan` checks `.contextguard/sessions` in the current project and known local directories. It never recursively scans the home directory, uploads data, or modifies an agent configuration. `analyze` reads explicit JSON files or one-level directories of JSON files.
+
+## Historical analytics and monitoring
+
+Import analyzed sessions into a local SQLite database:
+
+```bash
+contextguard import .contextguard/sessions --db .contextguard/history.db
+contextguard history --db .contextguard/history.db
+contextguard stats --db .contextguard/history.db --by project
+contextguard costs --db .contextguard/history.db --format json
+```
+
+`watch` polls explicit directories, ignores unchanged files, retries files that are still being written, and marks a file as processed only after successful ingestion:
+
+```bash
+contextguard watch --path .gemini/telemetry.log --otlp --db .contextguard/history.db
+```
+
+Use `--once` in scripts and tests. The watcher is monitoring-only; it does not block requests or collect prompts.
 
 ## Session schema
 
@@ -103,9 +129,18 @@ cached_input_per_million = 0.20
 [budget]
 warning_percent = 80
 session_usd = 1.00
+
+[budget.provider_usd]
+openai-compatible = 5.00
+
+[budget.model_usd]
+my-model = 2.00
+
+[budget.project_usd]
+my-project = 3.00
 ```
 
-The first release validates and reports budgets; it does not block requests sent by an agent that ContextGuard does not control.
+Budget policies are declarative and monitoring-only. The first release validates session, provider, model, and project limits; it does not block requests sent by an agent that ContextGuard does not control.
 
 ## Integrations
 
@@ -146,7 +181,7 @@ The test suite is deterministic and has no model or provider dependency. Fixture
 
 ## Status and roadmap
 
-This is the v0.1 foundation: normalized JSON sessions, deterministic demo mode, cost calculation, diagnostics, JSON/Markdown output, configuration, and tests. Next priorities are a versioned OpenTelemetry file adapter, safe agent discovery fixtures, historical aggregation, and CI policy checks.
+This is the v0.1 foundation: normalized JSON sessions, OpenTelemetry ingestion, deterministic demo mode, cost calculation, diagnostics, JSON/Markdown output, SQLite history, monitoring, declarative advisory budgets, configuration, and tests. Direct private-format adapters and blocking enforcement remain future work because they require stable public contracts.
 
 ## Contributing and license
 

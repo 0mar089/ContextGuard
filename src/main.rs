@@ -1,10 +1,17 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use contextguard::{
-    analyze, default_config_path, demo_sessions, discover_paths, load_config, load_otel_sessions,
-    load_sessions, markdown,
+    analyze, default_config_path, default_history_path, demo_sessions, discover_paths, load_config,
+    load_otel_sessions, load_sessions, markdown,
+    storage::{AggregateRow, HistoryRow, HistoryStore},
 };
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread,
+    time::{Duration, UNIX_EPOCH},
+};
 
 #[derive(Parser)]
 #[command(
@@ -44,6 +51,56 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long, default_value = "terminal")]
         format: String,
+    },
+    /// Import sessions or telemetry into a local SQLite history database.
+    Import {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        otlp: bool,
+    },
+    /// Show recently ingested sessions from local history.
+    History {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long, default_value = "terminal")]
+        format: String,
+    },
+    /// Aggregate historical usage by project, provider, model, or day.
+    Stats {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value = "project")]
+        by: String,
+        #[arg(long, default_value = "terminal")]
+        format: String,
+    },
+    /// Show historical costs grouped by model.
+    Costs {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value = "terminal")]
+        format: String,
+    },
+    /// Poll local session files and persist new or changed records.
+    Watch {
+        #[arg(long)]
+        path: Vec<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        otlp: bool,
+        #[arg(long, default_value_t = 5)]
+        interval: u64,
+        #[arg(long)]
+        once: bool,
     },
     /// Run a deterministic fictional session and show the full report.
     Demo {
@@ -115,11 +172,218 @@ fn run() -> Result<ExitCode> {
                 Some(&format),
             )
         }
+        Commands::Import {
+            paths,
+            config,
+            db,
+            otlp,
+        } => import_history(paths, config.as_deref(), db.as_deref(), otlp),
+        Commands::History { db, limit, format } => show_history(db.as_deref(), limit, &format),
+        Commands::Stats { db, by, format } => show_stats(db.as_deref(), &by, &format),
+        Commands::Costs { db, format } => show_stats(db.as_deref(), "model", &format),
+        Commands::Watch {
+            path,
+            config,
+            db,
+            otlp,
+            interval,
+            once,
+        } => watch(path, config.as_deref(), db.as_deref(), otlp, interval, once),
         Commands::Demo { format, config } => {
             report(demo_sessions(), config.as_deref(), Some(&format))
         }
         Commands::Doctor { config } => doctor(config.as_deref()),
         Commands::Init { path } => init_config(path),
+    }
+}
+
+fn history_store(path: Option<&Path>) -> Result<HistoryStore> {
+    let path = path
+        .map(PathBuf::from)
+        .or_else(default_history_path)
+        .context("cannot determine local history path; pass --db FILE")?;
+    HistoryStore::open(&path)
+}
+
+fn import_history(
+    paths: Vec<PathBuf>,
+    config_path: Option<&Path>,
+    db_path: Option<&Path>,
+    otlp: bool,
+) -> Result<ExitCode> {
+    if paths.is_empty() {
+        anyhow::bail!("import requires at least one session or telemetry path")
+    }
+    let sessions = if otlp {
+        load_otel_sessions(&paths)?
+    } else {
+        load_sessions(&paths)?
+    };
+    let config = load_config(config_path)?;
+    let report = analyze(sessions, &config);
+    let mut store = history_store(db_path)?;
+    let count = store.ingest(&report)?;
+    println!("Imported {count} session record(s) into history.");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn show_history(db_path: Option<&Path>, limit: u32, format: &str) -> Result<ExitCode> {
+    let store = history_store(db_path)?;
+    let rows = store.history(limit)?;
+    if format == "json" {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        print_history(&rows);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn show_stats(db_path: Option<&Path>, by: &str, format: &str) -> Result<ExitCode> {
+    let store = history_store(db_path)?;
+    let rows = store.aggregates(by)?;
+    if format == "json" {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        print_aggregates(&rows, by);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn watch(
+    paths: Vec<PathBuf>,
+    config_path: Option<&Path>,
+    db_path: Option<&Path>,
+    otlp: bool,
+    interval: u64,
+    once: bool,
+) -> Result<ExitCode> {
+    let paths = if paths.is_empty() {
+        vec![std::env::current_dir()?.join(".contextguard/sessions")]
+    } else {
+        paths
+    };
+    let config = load_config(config_path)?;
+    let mut store = history_store(db_path)?;
+    println!("Watching {} path(s); press Ctrl-C to stop.", paths.len());
+    loop {
+        let imported = watch_once(&paths, &config, &mut store, otlp)?;
+        if imported > 0 {
+            println!("Imported {imported} changed session file(s).");
+        }
+        if once {
+            break;
+        }
+        thread::sleep(Duration::from_secs(interval.max(1)));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn watch_once(
+    paths: &[PathBuf],
+    config: &contextguard::Config,
+    store: &mut HistoryStore,
+    otlp: bool,
+) -> Result<usize> {
+    let mut imported = 0;
+    for file in input_files(paths)? {
+        let metadata = match fs::metadata(&file) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        let modified_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        if !store.file_changed(&file, metadata.len(), modified_ns)? {
+            continue;
+        }
+        let loaded = if otlp {
+            load_otel_sessions(std::slice::from_ref(&file))
+        } else {
+            load_sessions(std::slice::from_ref(&file))
+        };
+        match loaded {
+            Ok(sessions) => {
+                let report = analyze(sessions, config);
+                store.ingest(&report)?;
+                store.mark_file_ingested(&file, metadata.len(), modified_ns)?;
+                imported += 1;
+            }
+            Err(error) => eprintln!(
+                "contextguard: waiting for complete file {} ({error:#})",
+                file.display()
+            ),
+        }
+    }
+    Ok(imported)
+}
+
+fn input_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_file() {
+            files.push(path.clone());
+            continue;
+        }
+        if !path.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(path)
+            .with_context(|| format!("reading watch directory {}", path.display()))?
+        {
+            let file = entry?.path();
+            if matches!(
+                file.extension().and_then(|extension| extension.to_str()),
+                Some("json" | "jsonl" | "log")
+            ) {
+                files.push(file);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn print_history(rows: &[HistoryRow]) {
+    println!("History ({})\n", rows.len());
+    println!(
+        "{:<24} {:<16} {:<18} {:>12} {:>12} {:>10}",
+        "Started", "Agent", "Model", "Input", "Output", "Cost"
+    );
+    for row in rows {
+        println!(
+            "{:<24} {:<16} {:<18} {:>12} {:>12} {:>10}",
+            row.started_at,
+            row.agent,
+            row.model,
+            row.input_tokens,
+            row.output_tokens,
+            if row.priced {
+                format!("${:.4}", row.cost_usd)
+            } else {
+                "unknown".into()
+            }
+        );
+    }
+}
+
+fn print_aggregates(rows: &[AggregateRow], dimension: &str) {
+    println!("Usage by {dimension}\n");
+    println!(
+        "{:<28} {:>10} {:>14} {:>14} {:>12}",
+        dimension, "Sessions", "Input", "Output", "Cost"
+    );
+    for row in rows {
+        println!(
+            "{:<28} {:>10} {:>14} {:>14} {:>12}",
+            row.key,
+            row.sessions,
+            row.input_tokens,
+            row.output_tokens,
+            format!("${:.4}", row.cost_usd)
+        );
     }
 }
 

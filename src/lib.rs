@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod storage;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub enum Measurement {
     Exact,
@@ -61,9 +63,17 @@ pub struct Budget {
     #[serde(default)]
     pub monthly_usd: Option<f64>,
     #[serde(default)]
+    pub weekly_usd: Option<f64>,
+    #[serde(default)]
     pub session_usd: Option<f64>,
     #[serde(default = "default_warning")]
     pub warning_percent: u8,
+    #[serde(default)]
+    pub provider_usd: std::collections::BTreeMap<String, f64>,
+    #[serde(default)]
+    pub model_usd: std::collections::BTreeMap<String, f64>,
+    #[serde(default)]
+    pub project_usd: std::collections::BTreeMap<String, f64>,
 }
 
 fn default_warning() -> u8 {
@@ -75,8 +85,12 @@ impl Default for Budget {
         Self {
             daily_usd: None,
             monthly_usd: None,
+            weekly_usd: None,
             session_usd: None,
             warning_percent: default_warning(),
+            provider_usd: Default::default(),
+            model_usd: Default::default(),
+            project_usd: Default::default(),
         }
     }
 }
@@ -168,6 +182,10 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
 
 pub fn default_config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|p| p.join("contextguard").join("config.toml"))
+}
+
+pub fn default_history_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|path| path.join("contextguard").join("history.db"))
 }
 
 pub fn load_sessions(paths: &[PathBuf]) -> Result<Vec<Session>> {
@@ -525,6 +543,38 @@ pub fn analyze(sessions: Vec<Session>, config: &Config) -> AnalysisReport {
             });
         }
     }
+    let mut provider_totals = std::collections::BTreeMap::new();
+    let mut model_totals = std::collections::BTreeMap::new();
+    let mut project_totals = std::collections::BTreeMap::new();
+    for item in &reports {
+        *provider_totals
+            .entry(item.session.provider.clone())
+            .or_insert(0.0) += item.cost.total_usd;
+        *model_totals
+            .entry(item.session.model.clone())
+            .or_insert(0.0) += item.cost.total_usd;
+        if let Some(project) = &item.session.project {
+            *project_totals.entry(project.clone()).or_insert(0.0) += item.cost.total_usd;
+        }
+    }
+    append_group_budget_diagnostics(
+        &mut diagnostics,
+        "provider",
+        &provider_totals,
+        &config.budget.provider_usd,
+    );
+    append_group_budget_diagnostics(
+        &mut diagnostics,
+        "model",
+        &model_totals,
+        &config.budget.model_usd,
+    );
+    append_group_budget_diagnostics(
+        &mut diagnostics,
+        "project",
+        &project_totals,
+        &config.budget.project_usd,
+    );
     AnalysisReport {
         schema_version: 1,
         sessions: reports,
@@ -532,6 +582,32 @@ pub fn analyze(sessions: Vec<Session>, config: &Config) -> AnalysisReport {
         total_input_tokens,
         total_output_tokens,
         diagnostics,
+    }
+}
+
+fn append_group_budget_diagnostics(
+    diagnostics: &mut Vec<Diagnostic>,
+    dimension: &str,
+    totals: &std::collections::BTreeMap<String, f64>,
+    limits: &std::collections::BTreeMap<String, f64>,
+) {
+    for (key, limit) in limits {
+        if let Some(total) = totals.get(key) {
+            if total > limit {
+                diagnostics.push(Diagnostic {
+                    severity: "error".into(),
+                    code: format!("{dimension}-budget-exceeded"),
+                    message: format!(
+                        "{dimension} `{key}` exceeds its configured budget ${limit:.4}"
+                    ),
+                    evidence: format!("cost=${total:.4}"),
+                    remediation: format!(
+                        "Review {dimension} usage or raise the committed policy deliberately."
+                    ),
+                    confirmed: true,
+                });
+            }
+        }
     }
 }
 
@@ -640,5 +716,25 @@ mod tests {
     fn markdown_is_machine_stable_enough_for_export() {
         let r = analyze(demo_sessions(), &Config::default());
         assert!(markdown(&r).contains("ContextGuard report"));
+    }
+    #[test]
+    fn scoped_budget_limit_produces_a_diagnostic() {
+        let mut config = Config::default();
+        config.prices.push(Price {
+            provider: "openai-compatible".into(),
+            model: "demo-coder".into(),
+            input_per_million: 10.0,
+            output_per_million: 30.0,
+            cached_input_per_million: Some(1.0),
+        });
+        config
+            .budget
+            .provider_usd
+            .insert("openai-compatible".into(), 0.0001);
+        let report = analyze(demo_sessions(), &config);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "provider-budget-exceeded"));
     }
 }

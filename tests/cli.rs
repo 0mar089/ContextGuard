@@ -88,3 +88,75 @@ fn otlp_adapter_aggregates_genai_usage_without_prompt_content() {
     assert!(stdout.contains("\"output_tokens\": 25"));
     assert!(!stdout.contains("must not appear"));
 }
+
+#[test]
+fn import_is_idempotent_and_stats_are_queryable() {
+    let dir = tempdir();
+    let file = dir.join("session.json");
+    let db = dir.join("history.db");
+    fs::write(&file, r#"{"id":"session-1","agent":"fixture","provider":"provider-a","model":"model-a","started_at":"2026-01-15T09:00:00Z","context_window":1000,"usage":{"input_tokens":100,"output_tokens":20,"cached_input_tokens":0,"reasoning_tokens":0,"measurement":"Exact"},"requests":1,"project":"project-a","source":"fixture"}"#).unwrap();
+    for _ in 0..2 {
+        let output = command()
+            .args([
+                "import",
+                file.to_str().unwrap(),
+                "--db",
+                db.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+    let output = command()
+        .args(["history", "--db", db.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    let output = command()
+        .args([
+            "stats",
+            "--db",
+            db.to_str().unwrap(),
+            "--by",
+            "project",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("project-a"));
+}
+
+#[test]
+fn watch_once_ingests_explicit_files() {
+    let dir = tempdir();
+    let file = dir.join("session.json");
+    let db = dir.join("history.db");
+    fs::write(&file, r#"{"id":"watch-1","agent":"fixture","provider":"provider-a","model":"model-a","started_at":"2026-01-15T09:00:00Z","usage":{"input_tokens":10,"output_tokens":5,"measurement":"Exact"},"requests":1,"source":"watch-fixture"}"#).unwrap();
+    let output = command()
+        .args([
+            "watch",
+            "--path",
+            file.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("Imported 1 changed session file(s)."));
+    let output = command()
+        .args(["history", "--db", db.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 1);
+}
