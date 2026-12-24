@@ -63,3 +63,5 @@ The final local gate was rerun on 2026-12-25:
 - Final Git status: clean, `main` ahead of `origin/main` by 10 commits.
 
 The required GitHub Actions matrix is configured but has not run. The local Rust installation contains only `x86_64-unknown-linux-gnu`; therefore macOS ARM64 and Windows x86_64 hosted execution cannot be represented as local passes. This keeps the final verdict at **CONDITIONAL GO**, not GO.
+
+As an additional local check, the two Rust targets were installed and cross-target compilation was attempted. The macOS ARM64 attempt stopped because the Linux host lacks Apple `cc`/SDK support; the Windows MSVC attempt stopped because the Linux host lacks MSVC `lib.exe`. These failures are toolchain limitations, not evidence that the source passes those platforms, so the hosted matrix remains the authoritative pending gate.

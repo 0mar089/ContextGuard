@@ -24,3 +24,12 @@ the release evidence and does not authorize publishing, tagging, or pushing.
 
 - [ ] Run the GitHub Actions matrix on all three required hosted platforms.
   This cannot be completed locally without pushing, which Mission 6 forbids.
+
+## Local cross-target evidence
+
+- [x] Installed `aarch64-apple-darwin` and `x86_64-pc-windows-msvc` Rust
+  targets.
+- [x] Attempted cross-target checks. macOS ARM64 is blocked by the host's lack
+  of Apple `cc`/SDK; Windows MSVC is blocked by the host's lack of `lib.exe`.
+  These are environment limitations, not product-test passes, and hosted CI is
+  still required.
