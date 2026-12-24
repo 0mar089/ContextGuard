@@ -38,12 +38,12 @@ The local `main` branch is clean and five commits ahead of `origin/main`; no rem
 
 ## Privacy, security, and dependency posture
 
-The runtime has no HTTP client, telemetry exporter, LLM integration, API-key lookup, shell execution, or recursive agent-directory scan. Input is read from explicit files/configuration and stored locally in SQLite. The repository has no vendored secrets in the audited tree. `cargo-audit` was not installed in this environment, so advisory-database scanning remains a CI/operator follow-up rather than a claimed result.
+The runtime has no HTTP client, telemetry exporter, LLM integration, API-key lookup, shell execution, or recursive agent-directory scan. Input is read from explicit files/configuration and stored locally in SQLite. The repository has no vendored secrets in the audited tree. `cargo audit` now exits successfully against the current lockfile after upgrading rusqlite/libsqlite3-sys to the patched SQLite line. It reports only two unmaintained dependency warnings for chrono and chrono-tz; both advisories state that no fixed upgrade is available, and the dependencies are used only for timezone-aware policy calendar calculations.
 
-The release workflow builds Linux x86_64, macOS ARM64, and Windows x86_64 artifacts and now emits SHA-256 sidecars. GitHub Actions and those non-Linux binaries were not executed locally, so the workflow remains unverified evidence.
+The CI workflow now targets Linux x86_64, macOS ARM64, and Windows x86_64 and runs formatting, strict Clippy, all-features tests, locked release builds, and locked packaging on each. A separate RustSec audit job runs on every push and pull request. The release workflow builds the same targets, verifies the package version against the tag, emits SHA-256 sidecars, and generates release notes. GitHub Actions and those non-Linux binaries were not executed locally, so the workflow remains unverified evidence.
 
 ## Verdict
 
 **CONDITIONAL GO for v1.0.0 release candidate.**
 
-The local product, migrations, watcher lifecycle, backup path, cost precision, privacy posture, documentation, release packaging, and clean installation are evidenced by passing checks above. Final publication should remain conditional on a successful GitHub Actions run for all three release targets and a dependency-advisory scan (`cargo audit` or equivalent) in CI. No local blocker remains for creating that release candidate, but those external checks were not available to this audit.
+The local product, migrations, watcher lifecycle, backup path, cost precision, privacy posture, documentation, dependency audit, release packaging, and clean installation are evidenced by passing checks above. Final publication remains conditional on a successful GitHub Actions run for all three release targets. No local blocker remains for creating that release candidate, but the remote cross-platform checks were not available to this audit.
